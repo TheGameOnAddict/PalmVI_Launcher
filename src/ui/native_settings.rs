@@ -1,11 +1,26 @@
 use super::{button_row, note};
 use crate::{theme, GraphicsSettings, OutputResolution, Project, ProjectLaunch};
+use crate::nvidia_rt::FramegenStartup;
 use eframe::egui::{self, Ui};
 
 pub(crate) struct NativeSetup {
     pub project: Project,
     pub draft: ProjectLaunch,
     pub revision: Option<String>,
+}
+
+pub(super) fn framegen_startup(ui: &mut Ui, current: FramegenStartup) -> Option<FramegenStartup> {
+    ui.label(egui::RichText::new("Frame generation at startup").font(theme::strong(14.0)));
+    let labels = FramegenStartup::ALL.map(FramegenStartup::label);
+    let selected = FramegenStartup::ALL.iter().position(|&v| v == current);
+    let choice = theme::segmented(ui, "framegen-startup-policy", &labels, selected, None)
+        .map(|i| FramegenStartup::ALL[i]);
+    note(ui, match choice.unwrap_or(current) {
+        FramegenStartup::BuildDefault => "Uses the native player's startup behavior. Some builds need one restart before F1 can enable frame generation.",
+        FramegenStartup::Prepare => "Prepares compatible builds for live F1 switching, even when starting with frame generation off. This can use extra GPU memory and reduce FPS.",
+        FramegenStartup::OnDemand => "Reserves GPU resources only when starting with frame generation enabled. To turn it on later, choose a multiplier in F1, save, and restart.",
+    });
+    choice
 }
 
 // Keep the form and advanced text on the same source of truth, including imported presets.
@@ -278,31 +293,31 @@ pub(super) fn controls(
         let fg = args.get("--framegen", true).unwrap_or_else(|| {
             if args.get("--no-framegen-ready", false).is_some() {
                 "off".into()
-            } else {
+            } else if args.get("--framegen-ready", false).is_some() {
                 "ready".into()
+            } else {
+                "default".into()
             }
         });
+        let mut fg_modes = vec![("default", "Use startup setting"), ("off", "Off · on demand")];
+        if fg == "ready" { fg_modes.push(("ready", "Off · ready for F1")); }
+        fg_modes.extend([("2", "2×"), ("3", "3×"), ("4", "4×"), ("5", "5×"), ("6", "6×")]);
         if let Some(v) = choice(
             &mut col[0],
             "Frame generation",
             &fg,
-            &[
-                ("ready", "Ready · enable with F1"),
-                ("off", "Off"),
-                ("2", "2×"),
-                ("3", "3×"),
-                ("4", "4×"),
-                ("5", "5×"),
-                ("6", "6×"),
-            ],
+            &fg_modes,
         ) {
             args.take("--no-framegen-ready", false);
+            args.take("--framegen-ready", false);
             args.put(
                 "--framegen",
-                (!matches!(v.as_str(), "off" | "ready")).then_some(v.as_str()),
+                (!matches!(v.as_str(), "off" | "ready" | "default")).then_some(v.as_str()),
             );
             if v == "off" {
                 args.0.insert(0, "--no-framegen-ready".into());
+            } else if v == "ready" {
+                args.0.insert(0, "--framegen-ready".into());
             }
         }
         let fps = args.get("--fps", true).unwrap_or("1000".into());
@@ -321,6 +336,7 @@ pub(super) fn controls(
             args.put("--fps", Some(&v));
         }
     });
+    note(ui, "Project Graphics controls whether F1 can enable frame generation live when starting with it off.");
     ui.add_space(8.0);
     egui::CollapsingHeader::new("Display and rendering options").show(ui,|ui|{
         ui.columns(2,|col|{
@@ -336,7 +352,7 @@ pub(super) fn controls(
             switch(&mut col[1],&mut args,profile,inherited_switches,"Native ray tracing","VICTORY_RT_NATIVE","0",&[("0","Off"),("1","On · experimental")]);
         });
         switch(ui,&mut args,profile,inherited_switches,"Ultrawide interface","VICTORY_UI_LETTERBOX","1",&[("1","Centered at 16:9"),("0","Stretch to fit")]);
-        note(ui,"DLSS requires NVIDIA files from Installation. Frame generation requires RTX 40 or newer, and 3×–6× requires RTX 50. Saved F1 choices can override launch defaults.");
+        note(ui,"DLSS requires NVIDIA files from Installation. Available frame-generation multipliers depend on the backend and GPU. Saved F1 choices can override launch defaults.");
     });
     if args.0 != old_args {
         profile.args = Some(args.text());

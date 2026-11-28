@@ -15,9 +15,19 @@ pub(crate) struct Studio {
     library_sort: LibrarySort,
     artwork: Artwork,
     specs_open: bool,
+    pub(super) confirm_remove_repo: Option<RemoveRepo>,
     history: history::History,
 }
 mod history;
+struct DraggedPin(String);
+
+#[derive(Clone)]
+pub(super) struct RemoveRepo {
+    pub repo: String,
+    pub opened_at: f64,
+    pub installed: bool,
+}
+
 mod quick;
 #[cfg(test)]
 pub(super) mod tests;
@@ -154,7 +164,8 @@ impl App {
                                     "Launch defaults",
                                     "Appearance & sharing",
                                     "Updates & credits",
-                                ][self.studio.settings_tab.min(4)]
+                                    "Controls",
+                                ][self.studio.settings_tab.min(5)]
                             } else {
                                 view_name(self.view)
                             })
@@ -368,14 +379,52 @@ impl App {
                 if pins.is_empty() {
                     note(ui, "Pin a project in Library.");
                 }
-                for p in pins {
-                    self.rail_project(ui, p, None);
+                let reorderable = pins.len() > 1;
+                for (index, p) in pins.iter().enumerate() {
+                    let row = self.rail_project(ui, p, None, reorderable);
+                    if !reorderable { continue; }
+                    if row.drag_started() {
+                        row.dnd_set_drag_payload(DraggedPin(p.repo.clone()));
+                    }
+                    if let Some(dragged) = row.dnd_hover_payload::<DraggedPin>() {
+                        if dragged.0 != p.repo {
+                            let after = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| pos.y >= row.rect.center().y));
+                            let y = if after { row.rect.bottom() } else { row.rect.top() };
+                            ui.painter().hline(row.rect.x_range(), y, Stroke::new(2.0_f32, theme::pink()));
+                            if row.dnd_release_payload::<DraggedPin>().is_some() {
+                                self.move_pin(&dragged.0, &p.repo, after);
+                            }
+                        }
+                    }
+                    row.context_menu(|ui| {
+                        if ui.add_enabled(index > 0, egui::Button::new("Move up")).clicked() {
+                            self.move_pin(&p.repo, &pins[index - 1].repo, false);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(index + 1 < pins.len(), egui::Button::new("Move down")).clicked() {
+                            self.move_pin(&p.repo, &pins[index + 1].repo, true);
+                            ui.close_menu();
+                        }
+                    });
+                    row.on_hover_text("Drag to reorder, or right-click for move options.");
+                }
+                if egui::DragAndDrop::has_payload_of_type::<DraggedPin>(ui.ctx()) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let clip = ui.clip_rect();
+                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|pos| clip.contains(*pos)) {
+                        let speed = ((24.0 - (pos.y - clip.top())).max(0.0)
+                            - (24.0 - (clip.bottom() - pos.y)).max(0.0)) * 10.0;
+                        if speed != 0.0 {
+                            ui.scroll_with_delta(vec2(0.0, speed * ui.input(|i| i.stable_dt.min(0.05))));
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 }
                 ui.add_space(7.0);
                 theme::caps(ui, "Recently played", 10.0, theme::muted());
                 for (time, p) in recent.iter().take(8) {
                     let played = crate::build_activity::local_time(*time);
-                    self.rail_project(ui, p, played.as_deref());
+                    self.rail_project(ui, p, played.as_deref(), false);
                 }
             });
         widgets::fade_edges(ui, list_start, out.inner_rect, 23.0, 30.0);
@@ -561,8 +610,19 @@ impl App {
         ("Available".into(), theme::muted())
     }
 
-    fn rail_project(&mut self, ui: &mut Ui, p: &Project, played: Option<&str>) {
-        let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), 43.0), Sense::click());
+    fn move_pin(&mut self, repo: &str, target: &str, after: bool) {
+        let pins = &mut self.saved.pinned;
+        let Some(from) = pins.iter().position(|p| p == repo) else { return };
+        let Some(to) = pins.iter().position(|p| p == target) else { return };
+        if from != to {
+            let pin = pins.remove(from);
+            pins.insert(to - usize::from(from < to) + usize::from(after), pin);
+        }
+    }
+
+    fn rail_project(&mut self, ui: &mut Ui, p: &Project, played: Option<&str>, reorderable: bool) -> egui::Response {
+        let sense = if reorderable { Sense::click_and_drag() } else { Sense::click() };
+        let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), 43.0), sense);
         if b.hovered() {
             ui.painter().rect_filled(r, 6.0, theme::raised());
         }
@@ -597,6 +657,7 @@ impl App {
         if b.clicked() {
             self.select_profile(&p.repo);
         }
+        b
     }
 
     fn library_projects(&self) -> Vec<Project> {
@@ -695,7 +756,7 @@ impl App {
                                 ui.selectable_value(&mut self.studio.library_sort, sort, sort.label());
                             }
                             ui.separator();
-                            fps_filter(ui, &mut self.saved.include_exact_60_fps);
+                            measurement_options(ui,&mut self.saved,None);
                         }).response.on_hover_text("Sort projects");
                 }
                 if self.screenshot_projects.is_none() {
@@ -752,7 +813,7 @@ impl App {
             self.discover_grid(ui, &rows);
             return;
         }
-        let averages = self.saved.play_stats.averages(self.saved.include_exact_60_fps);
+        let averages = measured_averages(&self.saved);
         match self.studio.library_sort {
             LibrarySort::Recent => rows.sort_by_cached_key(|p| {
                 std::cmp::Reverse(self.state_of(&p.repo).and_then(|s| s.activity).and_then(|a| a.last_run))
@@ -784,8 +845,11 @@ impl App {
                 };
             }
             let fps_title = match self.studio.library_sort {
+                LibrarySort::HighestFps if self.saved.gameplay_samples_only => "GAMEPLAY FPS ↓",
+                LibrarySort::LowestFps if self.saved.gameplay_samples_only => "GAMEPLAY FPS ↑",
                 LibrarySort::HighestFps => "AVG FPS ↓",
                 LibrarySort::LowestFps => "AVG FPS ↑",
+                _ if self.saved.gameplay_samples_only => "GAMEPLAY FPS",
                 _ => "AVG FPS",
             };
             for (x, label) in [
@@ -793,7 +857,7 @@ impl App {
                 (columns.status, "STATUS"),
                 (columns.last_played, "LAST PLAYED"),
                 (columns.fps, fps_title),
-                (w - 158.0, "PIN"),
+                (w - 166.0, "PIN"),
                 (w - 110.0, "ACTIONS"),
             ] {
                 ui.painter().text(
@@ -838,7 +902,7 @@ impl App {
         let x = r.left();
         let y = r.center().y;
         let play = Rect::from_center_size(pos2(r.right() - 32.0, y), vec2(32.0, 32.0));
-        let pin = Rect::from_center_size(pos2(r.right() - 148.0, y), vec2(29.0, 30.0));
+        let pin = Rect::from_center_size(pos2(r.right() - 156.0, y), vec2(29.0, 30.0));
         let open = Rect::from_min_max(r.min, pos2(pin.left(), r.bottom()));
         let row = ui
             .interact(open, ui.id().with("open"), Sense::click())
@@ -929,10 +993,7 @@ impl App {
         if b.clicked() {
             self.pin_project(&p.repo);
         }
-        let installed = state.as_ref().is_some_and(|s| s.installed)
-            || (state.as_ref().is_none_or(|s| s.checking.is_some())
-                && (p.archive_program().is_some_and(|exe| exe.is_file())
-                    || (p.is_git() && project_installed(&p.repo))));
+        let installed = installed_for_actions(p, state.as_ref());
         let running = self
             .project_jobs
             .get(&p.repo)
@@ -1004,6 +1065,29 @@ impl App {
             }
         }
         if !installed {
+            if self.can_remove_repo(p) {
+                let center = pos2(play.left() - 54.0, y);
+                let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
+                let response = ui.interact(rect, egui::Id::new(("remove-library-row", &p.repo)), Sense::click());
+                let label = format!("Remove {} from Library", self.display_name(p));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+                let paint = ui.painter();
+                let active = response.hovered() || response.has_focus();
+                let stroke = Stroke::new(1.5_f32, if active { theme::bad() } else { theme::muted() });
+                if active {
+                    paint.rect(rect, 6.0, theme::raised(), Stroke::new(1.0_f32, theme::line()));
+                }
+                let point = |x, y| center + vec2(x, y);
+                paint.rect_stroke(Rect::from_min_max(point(-4.5, -3.0), point(4.5, 6.0)), 1.5, stroke);
+                for x in [-1.5, 1.5] {
+                    paint.line_segment([point(x, -1.0), point(x, 3.5)], stroke);
+                }
+                paint.line_segment([point(-6.5, -4.5), point(6.5, -4.5)], stroke);
+                paint.line_segment([point(-2.0, -7.0), point(2.0, -7.0)], stroke);
+                if response.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.request_repo_removal(p, false, ctx);
+                }
+            }
             return;
         }
         let can_play = self.blocking_job(&p.repo, false).is_none()
@@ -1114,6 +1198,7 @@ impl App {
                         "Launch defaults",
                         "Appearance & sharing",
                         "Updates & credits",
+                        "Controls",
                     ]
                     .iter()
                     .enumerate()
@@ -1143,7 +1228,11 @@ impl App {
                     .id_salt(("settings", self.studio.settings_tab))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| match self.studio.settings_tab {
-                        1 => self.graphics_card(ui),
+                        1 => {
+                            self.graphics_card(ui);
+                            self.fps_settings_card(ui);
+                        }
+                        5 => self.global_controls(ui),
                         2 => {
                             self.launch_card(ui);
                             self.switches_card(ui);

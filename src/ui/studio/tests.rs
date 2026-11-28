@@ -114,6 +114,10 @@ impl Harness {
         let pos = self.at(label);
         self.click_at(pos);
     }
+    fn click_library_trash(&mut self, repo: &str) {
+        let response = self.ctx.read_response(egui::Id::new(("remove-library-row", repo))).unwrap();
+        self.click_at(response.rect.center());
+    }
 }
 /// Runs inside the isolated local-Git integration fixture.
 pub(crate) fn click_library_build(project: &Project, action: &str) {
@@ -181,6 +185,110 @@ fn queued_setup_keeps_choices_separate_and_cancel_preserves_profile() {
     assert!(h.app.native_setup.is_none());
     assert!(h.app.saved.project_launch.values().all(|l|!l.pending_setup));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uninstalled_repo_can_be_removed_from_library_or_profile_without_losing_settings() {
+    for from_profile in [false, true] {
+        let mut h = Harness::new();
+        let repo = "example/ocean";
+        let mut project = h.app.saved.custom[0].clone();
+        h.app.repos.lock().unwrap().get_mut(repo).unwrap().installed = false;
+        if from_profile {
+            project.custom = false;
+            *h.app.projects.lock().unwrap() = Some(Ok(vec![project.clone()]));
+            h.app.saved.custom.clear();
+        }
+        h.app.saved.pinned = vec![repo.into()];
+        h.app.saved.known_projects = vec![project];
+        h.settle();
+        if from_profile {
+            h.click("Ocean Drive");
+        }
+        let request = |h: &mut Harness| {
+            if from_profile {
+                h.click("Remove repo");
+            } else {
+                h.click_library_trash(repo);
+            }
+        };
+        request(&mut h);
+        assert!(h.labels.keys().any(|label| label.contains("Remove Ocean Drive from your library?")));
+        h.click("Cancel");
+        assert_eq!(h.app.library_projects().len(), 1);
+        request(&mut h);
+        h.click("Remove repo");
+        assert!(h.app.library_projects().is_empty());
+        assert!(h.app.saved.known_projects.is_empty());
+        assert!(h.app.saved.pinned.is_empty());
+        assert!(h.app.view == View::Library);
+        assert_eq!(h.app.saved.project_launch[repo].notes, "Existing notes");
+        if from_profile { assert!(h.app.all_projects().iter().any(|p| p.repo == repo)); }
+    }
+}
+
+#[test]
+fn installed_runtime_header_offers_shader_warmup_without_repo_removal() {
+    let mut h = Harness::new();
+    h.settle();
+    assert!(h.ctx.read_response(egui::Id::new(("remove-library-row", "example/ocean"))).is_none());
+    h.click("Ocean Drive");
+    assert!(h.labels.contains_key("Warm shaders"));
+    assert!(!h.labels.contains_key("Remove repo"));
+    h.app.saved.custom[0].archive_exe = Some("utility.exe".into());
+    h.settle();
+    assert!(!h.labels.contains_key("Warm shaders"));
+}
+
+#[test]
+fn removing_an_installed_project_from_the_list_requires_confirmation() {
+    let mut h = Harness::new();
+    h.size.y = 1600.0;
+    h.settle();
+    h.click("Ocean Drive");
+    h.click("Installation");
+    h.click("Remove from list");
+    assert!(h.labels.keys().any(|label| label.contains("Remove Ocean Drive from your library?")));
+    assert_eq!(h.app.saved.custom.len(), 1);
+    h.click("Cancel");
+    assert_eq!(h.app.saved.custom.len(), 1);
+    h.click("Remove from list");
+    h.click("Remove repo");
+    assert!(h.app.saved.custom.is_empty());
+    assert!(h.app.saved.project_launch.contains_key("example/ocean"));
+}
+
+#[test]
+fn installing_a_repo_closes_its_open_library_removal_dialog() {
+    let mut h = Harness::new();
+    h.app.repos.lock().unwrap().get_mut("example/ocean").unwrap().installed = false;
+    h.settle();
+    h.click_library_trash("example/ocean");
+    assert!(h.app.studio.confirm_remove_repo.is_some());
+    let _job = h.app.project_jobs.start("example/ocean", true, "Installing").unwrap();
+    h.settle();
+    assert!(h.app.studio.confirm_remove_repo.is_none());
+    assert_eq!(h.app.library_projects().len(), 1);
+}
+
+#[test]
+fn missing_zip_and_local_entries_can_be_removed_from_the_library() {
+    let root = tempfile::tempdir().unwrap();
+    for is_zip in [true, false] {
+        let mut h = Harness::new();
+        let project = &mut h.app.saved.custom[0];
+        if is_zip {
+            project.archive_exe = Some("missing-test/player.exe".into());
+        } else {
+            project.local_exe = Some(root.path().join("missing-player.exe").display().to_string());
+        }
+        h.app.repos.lock().unwrap().get_mut("example/ocean").unwrap().installed = false;
+        h.settle();
+        assert!(!h.labels.contains_key("Install"));
+        h.click_library_trash("example/ocean");
+        h.click("Remove repo");
+        assert!(h.app.saved.custom.is_empty());
+    }
 }
 
 #[test]
@@ -344,8 +452,158 @@ fn manager_creates_multiple_presets_without_a_project_and_edits_independently() 
     h.click("Ocean Drive");
     h.click("Launch settings");
     h.click("Evening");
+    // The expanded preset's actions can sit below the profile viewport.
+    if !h.labels.contains_key("Use for this project") {
+        h.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -220.0),
+            modifiers: Default::default(),
+        }]);
+        h.settle();
+    }
     h.click("Use for this project");
     assert_eq!(h.app.saved.project_launch["example/ocean"].args.as_deref(), Some("--example"));
+}
+
+#[test]
+fn project_cutoff_follows_global_until_overridden_and_reuses_saved_samples() {
+    let mut saved: crate::Saved = serde_json::from_str("{}").unwrap();
+    assert_eq!(saved.global_draw_cutoff(), 180);
+    for key in ["example/a", "example/b"] {
+        let run = saved.play_stats.start_with_cutoff(key.into(), saved.draw_cutoff_for_key(key));
+        for (draws, fps) in [(100, 90), (180, 70), (181, 30)] {
+            run.observe(&format!("victory_gpu::host: {fps} fps, 20 ms/frame, {draws} draws/frame"));
+        }
+        assert!(run.summary().contains("30.0 base FPS above 180 draws/frame"));
+    }
+    saved.project_launch.entry("example/b".into()).or_default().draw_cutoff = Some(100);
+    saved.draw_cutoff = Some(200);
+    let mut restored: crate::Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    let averages = measured_averages(&restored);
+    assert!(!averages.contains_key("example/a"));
+    assert_eq!(averages["example/b"], 50.0);
+    restored.project_launch.get_mut("example/b").unwrap().draw_cutoff = None;
+    assert!(measured_averages(&restored).is_empty());
+    restored.draw_cutoff = None;
+    assert_eq!(measured_averages(&restored)["example/b"], 30.0);
+}
+
+#[test]
+fn dragging_sidebar_pins_reorders_and_persists_without_opening_the_profile() {
+    let mut h = Harness::new();
+    let mut second = h.app.saved.custom[0].clone();
+    second.repo = "example/second".into();
+    second.name = "Second project".into();
+    h.app.saved.custom.push(second);
+    h.app.saved.pinned = vec!["example/ocean".into(), "example/second".into()];
+    h.settle();
+    let rail_pos = |h: &Harness, name: &str| {
+        *h.labels[name].iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap()
+    };
+    let drag = |h: &mut Harness, from: Pos2, to: Pos2| {
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        h.frame(vec![Event::PointerMoved(from + vec2(0.0, 9.0))]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        h.settle();
+    };
+    let ocean = rail_pos(&h, "Ocean Drive");
+    let second = rail_pos(&h, "Second project");
+    drag(&mut h, ocean, second + vec2(0.0, 18.0));
+    assert!(h.app.view == View::Library);
+    let restored: Saved = serde_json::from_str(&serde_json::to_string(&h.app.saved).unwrap()).unwrap();
+    assert_eq!(restored.pinned, ["example/second", "example/ocean"]);
+    let ocean = rail_pos(&h, "Ocean Drive");
+    let second = rail_pos(&h, "Second project");
+    assert!(second.y < ocean.y);
+    drag(&mut h, ocean, second);
+    assert_eq!(h.app.saved.pinned, ["example/ocean", "example/second"]);
+    let ocean = rail_pos(&h, "Ocean Drive");
+    h.click_at(ocean);
+    assert!(h.labels.contains_key("Play project"));
+}
+
+#[test]
+fn expanded_log_displays_new_output_and_returns_to_the_same_tab() {
+    let mut h = Harness::new();
+    h.size = vec2(960.0, 620.0);
+    h.app.job.lock().unwrap().log.push("First line".into());
+    h.settle();
+    h.click("Ocean Drive");
+    h.click_at(h.labels["Live logs"][0]);
+    h.click("Expand");
+    assert!(h.labels.contains_key("Expanded live log"));
+    h.app.job.lock().unwrap().log.push("New line while expanded".into());
+    h.settle();
+    h.click("Copy log");
+    assert!(h.copied.contains("New line while expanded"));
+    h.click("Collapse");
+    assert!(h.app.expanded_log.is_none() && h.labels.contains_key("Expand"));
+}
+
+#[test]
+fn controls_navigation_fits_narrow_profile_and_hides_title_presets_for_standalone_apps() {
+    let mut h = Harness::new();
+    h.size = vec2(960.0, 740.0);
+    h.app.saved.custom[0].archive_exe = Some("companion.exe".into());
+    h.settle();
+    h.click("Ocean Drive");
+    h.click("Controls");
+    h.click("Mouse & keyboard");
+    for label in ["Bindings", "Camera", "Keycaps", "Mouse & keyboard"] {
+        let pos = h.at(label);
+        assert!(pos.x > 0.0 && pos.x < h.size.x, "{label} is outside the viewport");
+    }
+    assert!(!h.labels.contains_key("Game presets"));
+}
+
+#[test]
+fn project_control_layout_stays_local_and_input_selects_game_presets() {
+    let mut h = Harness::new();
+    h.size = vec2(1440.0, 1080.0);
+    h.settle();
+    h.click("Ocean Drive");
+    h.click("Controls");
+    h.click("Customize for project");
+    h.click("Mouse & keyboard");
+    assert_eq!(h.app.saved.controller.mode, crate::controller::Mode::Runner);
+    let profile = &h.app.saved.project_launch["example/ocean"];
+    assert_eq!(profile.controller.as_ref().unwrap().mode, crate::controller::Mode::Universal);
+    h.click("Camera");
+    h.at("Calibrated mouse response");
+    h.click("Keycaps");
+    assert!(h.labels.contains_key("In-game keycaps"));
+    assert!(!h.labels.contains_key("Game presets"));
+    assert!(h.labels.contains_key("Mouse & keyboard settings"));
+    h.click("Use global layout");
+    assert!(h.app.saved.project_launch["example/ocean"].controller.is_none());
+    h.click("Launch settings");
+    assert!(!h.labels.contains_key("Game settings presets"));
+}
+
+#[test]
+fn graphics_cutoff_controls_and_controller_buttons_are_reachable() {
+    let mut h = Harness::new();
+    h.size = vec2(1440.0, 1000.0);
+    h.app.view = View::Settings;
+    h.app.studio.settings_tab = 1;
+    h.settle();
+    assert!(h.labels.contains_key("Automatic FPS cutoff"));
+    h.app.studio.settings_tab = 5;
+    h.settle();
+    h.click("A");
+    assert!(h.labels.contains_key("Select the button to swap with A."));
+    h.click("B");
+    assert_eq!(h.app.saved.controller.pad_output(0), 1);
+    assert_eq!(h.app.saved.controller.pad_output(1), 0);
+    h.click("Library");
+    h.click("Ocean Drive");
+    h.click("Graphics  ›");
+    h.click("Customize cutoff for this project");
+    assert_eq!(h.app.saved.project_launch["example/ocean"].draw_cutoff, Some(180));
+    h.click("Customize cutoff for this project");
+    assert_eq!(h.app.saved.project_launch["example/ocean"].draw_cutoff, None);
 }
 
 #[test]
@@ -360,7 +618,7 @@ fn fps_column_sorts_measured_projects_and_profile_resets_one_average() {
     }
     for (repo, value) in [("example/ocean", 25), ("example/high", 50)] {
         let session = h.app.saved.play_stats.start(repo.into());
-        session.observe(&format!("victory_gpu::host: {value} fps, 20 ms/frame"));
+        session.observe(&format!("victory_gpu::host: {value} fps, 20 ms/frame, 181 draws/frame"));
     }
     h.settle();
     h.click("AVG FPS");
@@ -371,8 +629,8 @@ fn fps_column_sorts_measured_projects_and_profile_resets_one_average() {
     assert!(h.at("AVERAGE FPS").y > h.at(&glyph::COPY.to_string()).y);
     assert!(h.at("PLAYTIME").x > h.at("AVERAGE FPS").x);
     h.click("25.0 FPS");
-    h.click("Exclude exactly 60 FPS");
-    assert!(h.app.saved.include_exact_60_fps);
+    h.click("All renderer readings");
+    assert!(h.app.saved.show_unfiltered_draws);
     h.click("Reset FPS average");
     assert!(h.labels.contains_key("AVERAGE FPS") && !h.labels.contains_key("25.0 FPS"));
     h.click("Library");
@@ -440,7 +698,7 @@ fn navigation_sharing_and_import_fit_the_minimum_window() {
     h.click("Ocean Drive");
     let logs_tab = h.labels["Live logs"][0];
     h.click_at(logs_tab);
-    assert!(h.labels.contains_key("Previous session logs") || h.app.log_expanded);
+    assert!(!h.labels.contains_key("Next launch  ›"));
     h.click("Sharing mode");
     assert!(h.app.screenshot_projects.is_some());
     assert!(!h.labels.contains_key("Ocean Drive") && !h.labels.contains_key("Copy repo link"));

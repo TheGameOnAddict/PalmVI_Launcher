@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+
 pub(super) mod manager;
 
 const MAX_PRESET_BYTES: usize = 128 * 1024;
@@ -27,6 +28,8 @@ pub(super) fn show(
     project: &Project,
     revision: Option<&str>,
     can_rescan: bool,
+
+    idle: bool,
     native_graphics: Option<crate::GraphicsSettings>,
     global_graphics: crate::GraphicsSettings,
 ) -> bool {
@@ -127,6 +130,8 @@ pub(super) fn show(
         });
     });
     ui.add_space(8.0);
+
+    if !standalone { super::f1_settings::show(ui, project, idle); }
     let mut chosen_script = None;
     let mut copy_script = None;
     let mut chosen_preset = None;

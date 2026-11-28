@@ -7,6 +7,55 @@ use std::{
 
 use crate::{Launch, OutputResolution, EXE_NAME};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum FramegenStartup {
+    #[default]
+    BuildDefault,
+    Prepare,
+    OnDemand,
+}
+
+impl FramegenStartup {
+    pub(super) const ALL: [Self; 3] = [Self::BuildDefault, Self::Prepare, Self::OnDemand];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BuildDefault => "Build default",
+            Self::Prepare => "Prepare at startup",
+            Self::OnDemand => "On demand",
+        }
+    }
+
+    fn flag(self, root: &Path, exe: &Path, args: &[String]) -> Option<&'static str> {
+        if self == Self::BuildDefault || args.iter().take_while(|s| s.as_str() != "--").any(|s|
+            matches!(s.split('=').next(), Some("--framegen" | "--framegen-ready" | "--no-framegen-ready"))) {
+            return None;
+        }
+        // Earlier native players prepared by default and only declared the negative
+        // flag. Both checkout and installed player must advertise an explicit flag.
+        let (field, flag, needle): (_, _, &[u8]) = match self {
+            Self::Prepare => ("framegen_ready: bool,", "--framegen-ready", b"--framegen-ready"),
+            Self::OnDemand => ("no_framegen_ready: bool,", "--no-framegen-ready", b"no-framegen-ready"),
+            Self::BuildDefault => return None,
+        };
+        let source = std::fs::read_to_string(root.join("apps/victory/src/play.rs")).ok()?;
+        if !source.lines().any(|line| line.trim() == field) {
+            return None;
+        }
+        use std::io::Read;
+        let mut file = std::fs::File::open(exe).ok()?;
+        let mut chunk = [0u8; 65536];
+        let mut carry = 0;
+        loop {
+            let read = file.read(&mut chunk[carry..]).ok()?;
+            if read == 0 { return None; }
+            let len = carry + read;
+            if memchr::memmem::find(&chunk[..len], needle).is_some() { return Some(flag); }
+            carry = len.min(needle.len() - 1);
+            chunk.copy_within(len - carry..len, 0);
+        }
+    }
+}
 
 pub(super) fn supported(root: &Path) -> bool {
     root.join("Get-NVIDIA-DLSS.cmd").is_file()
@@ -23,7 +72,7 @@ pub(super) fn has_overlay_player(root: &Path) -> bool {
 
 // Read only the literal --set pairs from the upstream recommended Fast preset.
 // No batch commands or substitutions are evaluated.
-fn fast_switches(script: &str) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn fast_switches(script: &str) -> Result<BTreeMap<String, String>, String> {
     let mut lines = script.lines().map(str::trim);
     if !lines.any(|line| line.eq_ignore_ascii_case(":fast")) {
         return Err("The installed PLAY.cmd has no recognized Fast preset.".into());
@@ -78,6 +127,9 @@ pub(super) fn command(
         }
     }
     settings.insert("VICTORY_FULLSCREEN".into(), if launch.fullscreen { "1" } else { "0" }.into());
+    // The native player accepts zero to skip its first-run frame-generation workaround.
+    // Keep explicit project switches and command-line overrides authoritative.
+    settings.entry("VICTORY_WARMUP_RESTART".into()).or_insert_with(|| "0".into());
     let mut cmd = Command::new(exe);
     cmd.current_dir(root)
         .stdin(Stdio::null())
@@ -130,6 +182,18 @@ pub(super) fn command(
                 settings.insert(key.into(), value.trim().into());
             }
         }
+    }
+    if let Some(catalog) = crate::f1_menu::settings::installed(exe) {
+        let path = crate::f1_menu::settings::profile(repo);
+        let old = crate::f1_menu::settings::legacy(&catalog);
+        crate::f1_menu::settings::initialize(&path, old.as_deref())
+            .map_err(|e| format!("Preparing this project's F1 settings: {e}"))?;
+        cmd.env(crate::f1_menu::settings::PROFILE_ENV, &path);
+        let text = std::fs::read_to_string(path).map_err(|e|format!("Reading this project's F1 settings: {e}"))?;
+        let saved = crate::f1_menu::settings::values(&text);
+        // A saved F1 selection takes precedence over the profile baseline.
+        // An explicitly supplied --set argument below remains authoritative.
+        settings.retain(|k,_| !saved.contains_key(k.as_str()) || !catalog.settings.iter().any(|s|s.key==*k));
     }
     // Normalize native --set overrides too, so warm-up sees exactly the same switches
     // and a selected save can still override VICTORY_DATA_DIR at the final launch step.
@@ -185,6 +249,9 @@ pub(super) fn command(
             cmd.arg("--set").arg(format!("{key}={value}"));
         }
     }
+    if let Some(flag) = launch.framegen_startup.flag(root, exe, &launch.args) {
+        cmd.arg(flag);
+    }
     cmd.args(native_args);
     Ok(cmd)
 }
@@ -192,6 +259,42 @@ pub(super) fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_policy_follows_project_overrides_and_the_players_supported_flags() {
+        use FramegenStartup::{BuildDefault, OnDemand, Prepare};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("apps/victory/src");
+        std::fs::create_dir_all(&source).unwrap();
+        let source = source.join("play.rs");
+        let exe = root.join("victory.exe");
+        std::fs::write(&source, "framegen_ready: bool,\nno_framegen_ready: bool,").unwrap();
+        let mut bytes = vec![0; 65531];
+        bytes.extend_from_slice(b"--framegen-ready\x00no-framegen-ready");
+        std::fs::write(&exe, bytes).unwrap();
+        let saved: crate::Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(saved.launch("test/one", false).framegen_startup, BuildDefault);
+        let mut saved = crate::Saved { framegen_startup: Prepare, ..saved };
+        assert_eq!(saved.launch("test/one", false).framegen_startup, Prepare);
+        saved.project_launch.entry("test/one".into()).or_default().framegen_startup = Some(OnDemand);
+        assert_eq!(saved.launch("test/one", false).framegen_startup, OnDemand);
+        assert_eq!(saved.launch("test/two", false).framegen_startup, Prepare);
+        assert_eq!(Prepare.flag(root, &exe, &[]), Some("--framegen-ready"));
+        assert_eq!(OnDemand.flag(root, &exe, &[]), Some("--no-framegen-ready"));
+        assert_eq!(BuildDefault.flag(root, &exe, &[]), None);
+        for explicit in ["--framegen=2", "--no-framegen-ready", "--framegen-ready"] {
+            assert_eq!(Prepare.flag(root, &exe, &[explicit.into()]), None);
+        }
+        // An older executable remains installed while the checkout has been updated.
+        std::fs::write(&exe, "--no-framegen-ready").unwrap();
+        assert_eq!(Prepare.flag(root, &exe, &[]), None);
+        assert_eq!(OnDemand.flag(root, &exe, &[]), Some("--no-framegen-ready"));
+        // A source declaration for only the negative flag must not match the positive one.
+        std::fs::write(&source, "no_framegen_ready: bool,").unwrap();
+        std::fs::write(&exe, "--framegen-ready --no-framegen-ready").unwrap();
+        assert_eq!(Prepare.flag(root, &exe, &[]), None);
+    }
 
     #[test]
     fn original_nvidia_source_uses_native_play_without_the_fast_wrapper() {
@@ -210,9 +313,32 @@ mod tests {
         assert_eq!(args[0], "play");
         assert!(args.iter().any(|s| s == "--series-s"));
         assert!(args.iter().any(|s| s == "balanced"));
+        assert!(args.windows(2).any(|pair| pair == ["--set", "VICTORY_WARMUP_RESTART=0"]));
         assert!(!args.iter().any(|s| s.contains("VICTORY_REFLEX") || s == "--console"));
         assert_eq!(crate::detect_build_profile(&root), "release");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_restart_timer_is_passed_once_and_arguments_take_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = root.join("victory.exe");
+        let mut launch = crate::Saved::default().launch("local/overlay-test", false);
+        launch.extra = "VICTORY_WARMUP_RESTART=30".into();
+        for (args, expected) in [
+            (vec![], "30"),
+            (vec!["--set=VICTORY_WARMUP_RESTART=10".into()], "10"),
+        ] {
+            launch.args = args;
+            let cmd = command(&exe, root, "local/overlay-test", &launch).unwrap();
+            let args: Vec<_> = cmd.get_args().filter_map(|s| s.to_str()).collect();
+            let timers: Vec<_> = args.windows(2)
+                .filter(|p| p[0] == "--set")
+                .filter_map(|p| p[1].strip_prefix("VICTORY_WARMUP_RESTART="))
+                .collect();
+            assert_eq!(timers, [expected]);
+        }
     }
 
     #[test]

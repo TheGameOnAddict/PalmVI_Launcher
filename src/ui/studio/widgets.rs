@@ -177,7 +177,7 @@ pub(in crate::ui) fn tabs(
 
 pub(in crate::ui) fn tab_row(ui: &mut Ui, items: &[(usize, String)], selected: usize) -> Option<usize> {
     let mut next = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (i, label) in items {
             let g = ui.painter().layout_no_wrap(
@@ -198,6 +198,7 @@ pub(in crate::ui) fn tab_row(ui: &mut Ui, items: &[(usize, String)], selected: u
                     theme::muted()
                 },
             );
+            b.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected == *i, label));
             if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 next = Some(*i);
             }

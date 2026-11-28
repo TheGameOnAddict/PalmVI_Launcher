@@ -1,0 +1,484 @@
+use std::{fs, io::Read, path::Path};
+
+const READER: &str = include_str!("../../data/palmvi_pad_reader.rs");
+const PAD_FN: &str = "fn pad(&mut self, slot: usize) -> Option<PadState> {";
+const HOST: &str = "impl Source for Host {";
+const NATIVE: &[u8] = b"gameinput: raw mouse input on the title's window";
+pub(crate) const CHANNEL: &str = "PALMVI_GAMEINPUT_V1";
+pub(crate) const PAD_BUTTONS: &str = "PALMVI_PAD_BUTTONS_V1";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Support {
+    DirectSchemes,
+    Direct,
+    Palm,
+    Neptune,
+    External,
+}
+
+pub(crate) fn identify(executable: &Path) -> Support {
+    let markers: &[(&[u8], Support)] = &[
+        (b"PALMVI_SCHEME_EVENT_V1", Support::DirectSchemes),
+        (b"PALMVI_TITLE_INPUT_V2", Support::Direct),
+        (CHANNEL.as_bytes(), Support::Palm),
+        (NATIVE, Support::Neptune),
+    ];
+    detect_marker(executable, markers).unwrap_or(Support::External)
+}
+
+pub(crate) fn supports_button_swaps(executable: &Path) -> bool {
+    detect_marker(executable, &[(PAD_BUTTONS.as_bytes(), ())]).is_some()
+}
+
+pub(crate) fn supports_scheme_hud(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"PALMVI_HUD_ART_V1", ())]).is_some()
+}
+
+// Markers are listed by priority and can span two chunks in a compiled executable.
+fn detect_marker<T: Copy>(executable: &Path, markers: &[(&[u8], T)]) -> Option<T> {
+    let mut file = fs::File::open(executable).ok()?;
+    let mut buf = [0u8; 65536];
+    let mut carry = 0;
+    let overlap = markers.iter().map(|(name, _)| name.len() - 1).max()?;
+    let mut best = markers.len();
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let data = &buf[..carry + n];
+        for (i, &(marker, kind)) in markers[..best].iter().enumerate() {
+            if memchr::memmem::find(data, marker).is_some() {
+                if i == 0 { return Some(kind); }
+                best = i;
+                break;
+            }
+        }
+        let end = data.len();
+        carry = end.min(overlap);
+        buf.copy_within(end - carry..end, 0);
+    }
+    markers.get(best).map(|&(_, kind)| kind)
+}
+
+fn insert_at(source: &str) -> Option<usize> {
+    if source.contains("gameinput: raw mouse input on the title's window")
+        || !source.contains("fn convert(pad: &XINPUT_GAMEPAD) -> PadState")
+    {
+        return None;
+    }
+    let (_, host) = source.split_once(HOST)?;
+    let implementation = host.split("\n    }").next()?;
+    let offset = implementation.find(PAD_FN)?;
+    Some(source.len() - host.len() + offset + PAD_FN.len())
+}
+
+fn block() -> String {
+    format!(
+        "\n// BEGIN PalmVI GameInput v1\n{}\n// END PalmVI GameInput v1\n",
+        with_mouse_curve(READER)
+    )
+}
+
+fn with_mouse_curve(code: &str) -> String {
+    code.replace(
+        "// PALMVI_SHARED_MOUSE_CURVE",
+        concat!(include_str!("../../data/palmvi_mouse_curve.rs"), r#"
+fn player_classic_mouse() -> bool {
+    static CLASSIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CLASSIC.get_or_init(|| std::env::var("PALMVI_CLASSIC_MOUSE").as_deref() == Ok("1"))
+}
+fn player_slow_look_assist() -> f32 {
+    static AMOUNT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AMOUNT.get_or_init(|| std::env::var("PALMVI_SLOW_LOOK_ASSIST").ok()
+        .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0))
+}
+"#),
+    )
+}
+
+pub(crate) struct Edits {
+    shared: Vec<crate::source_edit::SourceEdit>,
+    direct: Vec<crate::source_edit::SourceEdit>,
+}
+impl Edits {
+    pub(crate) fn remove_direct(&mut self) -> Result<bool, String> {
+        let installed = !self.direct.is_empty();
+        for edit in self.direct.iter_mut().rev() {
+            edit.restore()?;
+        }
+        self.direct.clear();
+        Ok(installed)
+    }
+    pub(crate) fn restore(&mut self) -> Result<(), String> {
+        self.remove_direct()?;
+        for edit in self.shared.iter_mut().rev() {
+            edit.restore()?;
+        }
+        Ok(())
+    }
+}
+pub(crate) fn prepare(root: &Path) -> Result<Option<Edits>, String> {
+    use crate::source_edit::SourceEdit;
+    let input = "crates/victory-hle/src/modules/gameinput.rs";
+    let lifecycle = "crates/victory-hle/src/modules/lifecycle.rs";
+    let mut edits = Edits {
+        shared: vec![],
+        direct: vec![],
+    };
+    let poll = "std::array::from_fn(|slot| source.pad(slot)";
+    if let Some(buttons) = SourceEdit::insert(root, input, "// PalmVI physical pad buttons",
+        format!("\n// PalmVI physical pad buttons\n{}\n", include_str!("../../data/palmvi_pad_buttons.rs")),
+        |s| {
+            let start = s.find(poll)?;
+            let constants = ["A", "B", "X", "Y", "LEFT_SHOULDER", "RIGHT_SHOULDER", "VIEW", "MENU",
+                "LEFT_STICK", "RIGHT_STICK", "UP", "DOWN", "LEFT", "RIGHT"];
+            (s.contains("buttons: u32") && s.contains("left_trigger: f32") && s.contains("right_trigger: f32")
+                && constants.iter().all(|c| s.contains(&format!("const {c}: u32"))))
+                .then_some(start + poll.len())
+        })? {
+        edits.shared.push(buttons);
+    }
+    let Some(reader) = SourceEdit::insert(root, input, "// BEGIN PalmVI GameInput", block(), insert_at)? else {
+        return Ok((!edits.shared.is_empty()).then_some(edits));
+    };
+    edits.shared.push(reader);
+    let inflate = "fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {";
+    if let Some(icons) = SourceEdit::insert(
+        root,
+        "crates/victory-hle/src/modules/dstorage.rs",
+        "// PalmVI keyboard prompt resource",
+        format!(
+            "\n// PalmVI keyboard prompt resource\n{}\n",
+            include_str!("../../data/palmvi_prompt_reader.rs")
+        ),
+        |s| s.find(inflate).map(|p| p + inflate.len()),
+    )? {
+        edits.shared.push(icons);
+    }
+    let proc = "extern \"system\" fn window_proc(";
+    let locate = |s: &str| {
+        let start = s.find(proc)?;
+        let end = s[start..].find(") -> LRESULT {")? + start + ") -> LRESULT {".len();
+        ["hwnd:", "message:", "wparam:", "lparam:"]
+            .iter()
+            .all(|a| s[start..end].contains(a))
+            .then_some(end)
+    };
+    let Some(window) = SourceEdit::insert(root,lifecycle,"// PalmVI title window input",
+        "\n// PalmVI title window input\nif super::gameinput::palmvi_native::message(hwnd,message,wparam,lparam) { return 1; }\n".into(),locate)?
+        else { return Ok(Some(edits)); };
+    let module = SourceEdit::insert(
+        root,
+        input,
+        "// PalmVI title input module",
+        format!(
+            "\n// PalmVI title input module\n{}\n",
+            with_mouse_curve(include_str!("../../data/palmvi_title_input.rs"))
+        ),
+        |s| Some(s.len()),
+    )?;
+    let direct=SourceEdit::insert(root,input,"// PalmVI direct pad",
+        "\n// PalmVI direct pad\nif slot == 0 { if let Some((b,lt,rt,lx,ly,rx,ry))=super::palmvi_native::read() { return Some(convert(&XINPUT_GAMEPAD {wButtons:b,bLeftTrigger:lt,bRightTrigger:rt,sThumbLX:lx,sThumbLY:ly,sThumbRX:rx,sThumbRY:ry})); } }\n".into(),insert_at)?;
+    if let (Some(module), Some(direct)) = (module, direct) {
+        edits.direct.extend([window, module, direct]);
+        let host_mouse = "fn mouse(&mut self) -> Option<MouseState> {";
+        let getter = "extern \"system\" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {";
+        let consumed = "if let Value::Mouse(state) = &reading(this).value && !out.is_null() {";
+        let current = fs::read_to_string(root.join(input)).map_err(|e| e.to_string())?;
+        if current.split_once(getter).is_some_and(|(_, rest)| rest.trim_start().starts_with(consumed))
+            && current.contains("victory_gpu::SETTINGS_MENU_OPEN")
+            && current.contains("fn apply_mouse_sample(")
+        {
+            let producer = SourceEdit::insert(root, input, "// PalmVI mouse device reading",
+                "\n// PalmVI mouse device reading\nif let Some(delta) = super::palmvi_native::device_delta() { let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed); return Some(super::apply_mouse_sample(&mut self.mouse, delta, 0, menu)); }\n".into(),
+                |s| { let host=s.find(HOST)?; let rest=&s[host..]; let start=rest.find(host_mouse)?+host_mouse.len();
+                    rest[start..].trim_start().starts_with("let delta = crate::modules::lifecycle::captured_mouse_delta()?;").then_some(host+start) })?;
+            if let Some(producer) = producer {
+                let consumer = SourceEdit::insert(root,input,"// PalmVI mouse device consumed",
+                    "\n// PalmVI mouse device consumed\n#[cfg(windows)] palmvi_native::device_read();\n".into(),
+                    |s| { let begin=s.find(getter)?; Some(begin+s[begin..].find(consumed)?+consumed.len()) })?;
+                if let Some(consumer) = consumer { edits.direct.extend([producer,consumer]); }
+            }
+        }
+    }
+    Ok(Some(edits))
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+    use crate::controller::{virtual_pad, Layout, Mode};
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
+    use std::{io::Write, path::PathBuf};
+
+    #[test]
+    fn physical_swaps_reach_the_players_report_with_native_stick_motion() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("crates/victory-hle/src/modules/gameinput.rs");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let mut fixture = String::new();
+        for (i, name) in ["A","B","X","Y","LEFT_SHOULDER","RIGHT_SHOULDER","VIEW","MENU",
+            "LEFT_STICK","RIGHT_STICK","UP","DOWN","LEFT","RIGHT"].iter().enumerate() {
+            fixture.push_str(&format!("const {name}: u32 = 1 << {i};\n"));
+        }
+        fixture.push_str(r#"
+struct Pad { buttons: u32, left_trigger: f32, right_trigger: f32, stick: i16 }
+struct Source;
+impl Source {
+    fn pad(&self, slot: usize) -> Option<Pad> {
+        Some(Pad {buttons: A | (1 << 30), left_trigger: slot as f32 * 0.75, right_trigger: 0.375, stick: -718})
+    }
+}
+fn main() {
+    let source = Source;
+    let pads: [Option<Pad>;2] = std::array::from_fn(|slot| source.pad(slot));
+    let swapped = std::env::args().nth(1).as_deref() == Some("swapped");
+    for (i,pad) in pads.into_iter().enumerate() {
+        let pad = pad.unwrap();
+        let expected = if swapped { B | if i == 1 { X } else { 0 } } else { A };
+        assert_eq!(pad.buttons, expected | (1 << 30));
+        assert_eq!(pad.left_trigger, if swapped { 0.0 } else { i as f32 * 0.75 });
+        assert_eq!(pad.right_trigger, 0.375);
+        assert_eq!(pad.stick, -718);
+    }
+}"#);
+        fs::write(&src, &fixture).unwrap();
+        let mut edit = prepare(temp.path()).unwrap().expect("physical pad reader");
+        let binary = temp.path().join("pad-report.exe");
+        let built = Command::new("rustc").args(["--edition=2024"]).arg(&src).arg("-o").arg(&binary).output().unwrap();
+        edit.restore().unwrap();
+        assert_eq!(fs::read_to_string(src).unwrap(), fixture);
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        assert!(supports_button_swaps(&binary));
+        let mut layout = Layout::default();
+        layout.swap_pad_buttons(0, 1);
+        layout.swap_pad_buttons(2, 6);
+        assert!(Command::new(&binary).arg("swapped").env(PAD_BUTTONS, layout.pad_swap_argument().unwrap()).status().unwrap().success());
+        assert!(Command::new(&binary).env(PAD_BUTTONS, "0000000000000000").status().unwrap().success());
+        assert!(Command::new(&binary).env_remove(PAD_BUTTONS).status().unwrap().success());
+    }
+
+    // A separate Windows process calls the exact adapter compiled into a player.
+    #[test]
+    fn game_poll_reads_buttons_and_accumulated_mouse_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir
+            .path()
+            .join("crates/victory-hle/src/modules/gameinput.rs");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        let original = r#"
+#![allow(non_snake_case, non_camel_case_types)]
+#[derive(Default)] struct XINPUT_GAMEPAD { wButtons:u16,bLeftTrigger:u8,bRightTrigger:u8,sThumbLX:i16,sThumbLY:i16,sThumbRX:i16,sThumbRY:i16 }
+type PadState = (u16,u8,i16,i16);
+fn convert(pad: &XINPUT_GAMEPAD) -> PadState { (pad.wButtons,pad.bRightTrigger,pad.sThumbLX,pad.sThumbRX) }
+trait Source {fn pad(&mut self,slot:usize)->Option<PadState>;}
+struct Host;
+impl Source for Host {
+    fn pad(&mut self, slot: usize) -> Option<PadState> { None }
+}
+fn main() {
+    use std::io::{self,Write};
+    let mut host = Host;
+    println!("{:?}",host.pad(0)); io::stdout().flush().unwrap();
+    if std::env::var_os("PALMVI_GAMEINPUT_V1").is_some() {
+        for _ in 0..4 {
+            let mut line=String::new(); io::stdin().read_line(&mut line).unwrap();
+            let (b,t,x,r)=host.pad(0).unwrap();
+            println!("{b} {t} {x} {r}"); io::stdout().flush().unwrap();
+        }
+    }
+}"#;
+        fs::write(&src, original).unwrap();
+        let mut installed = prepare(dir.path()).unwrap().unwrap();
+        let exe = dir.path().join("player.exe");
+        let out = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        installed.restore().unwrap();
+        assert_eq!(fs::read_to_string(src).unwrap(), original);
+        assert_eq!(identify(&exe), Support::Palm);
+        assert_eq!(
+            String::from_utf8(
+                Command::new(&exe)
+                    .env_remove(CHANNEL)
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap()
+            .trim(),
+            "None"
+        );
+        let layout = Layout {
+            mode: Mode::Universal,
+            ..Default::default()
+        };
+        let mut command = Command::new(&exe);
+        let Some(virtual_pad::Output::Runtime(channel, _scheme)) =
+            virtual_pad::connect(&layout, &mut command, &Default::default()).unwrap()
+        else {
+            panic!("expected driver-free input")
+        };
+        let pad = vigem_client::XGamepad {
+            buttons: 0x1000.into(),
+            right_trigger: 255,
+            thumb_lx: -23000,
+            ..Default::default()
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut lines = reader.lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "Some((0, 0, 0, 0))");
+        let mut send = child.stdin.take().unwrap();
+        channel.update(&pad, Some(([0, 0], &layout)));
+        writeln!(send).unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "4096 255 -23000 0");
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        for _ in 0..3 {
+            channel.update(&pad, Some(([10, 0], &layout)));
+        }
+        channel.update(&pad, Some(([0, 0], &layout)));
+        writeln!(send).unwrap();
+        let result = lines.next().unwrap().unwrap();
+        assert!(
+            result.starts_with("4096 255 -23000 ")
+                && result
+                    .split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap()
+                    > 0,
+            "{result}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(24));
+        channel.update(&pad, Some(([0, 0], &layout)));
+        writeln!(send).unwrap();
+        let released = lines.next().unwrap().unwrap();
+        let axis = |line: &str| {
+            line.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<i32>()
+                .unwrap()
+        };
+        assert!((0..axis(&result)).contains(&axis(&released)));
+        channel.update(&Default::default(), None);
+        writeln!(send).unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "0 0 0 0");
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires a local Neptune 1.0.2 ZIP in PALMVI_INPUT_TEST_ZIP"]
+    fn recognizes_packaged_player_without_running_it() {
+        let zip = fs::File::open(std::env::var_os("PALMVI_INPUT_TEST_ZIP").unwrap()).unwrap();
+        let mut zip = zip::ZipArchive::new(zip).unwrap();
+        let mut exe = tempfile::NamedTempFile::new().unwrap();
+        let mut entry = zip.by_name("victory.exe").unwrap();
+        std::io::copy(&mut entry, &mut exe).unwrap();
+        assert_eq!(identify(exe.path()), Support::Neptune);
+        let mut cmd = Command::new(exe.path());
+        let layout = Layout {
+            mode: Mode::Universal,
+            sensitivity: 1.25,
+            schemes_enabled: false,
+            ..Default::default()
+        };
+        assert!(virtual_pad::connect(&layout, &mut cmd, &Default::default())
+            .unwrap()
+            .is_none());
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "VICTORY_MOUSE" && v == Some("1.25".as_ref())));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable VIctory source checkout specified by PALMVI_INPUT_TEST_CHECKOUT"]
+    fn check_real_gameinput_crate() {
+        let root = PathBuf::from(std::env::var_os("PALMVI_INPUT_TEST_CHECKOUT").unwrap());
+        let mut adapter = prepare(&root).unwrap().expect("compatible source");
+        let mut command = if let Some(deps) = std::env::var_os("PALMVI_INPUT_TEST_DEPENDENCIES") {
+            let deps = PathBuf::from(deps);
+            let mut rustc = Command::new("rustc");
+            rustc
+                .current_dir(root.join("crates/victory-hle"))
+                .args([
+                    "--edition=2024",
+                    "--crate-name",
+                    "victory_hle",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "src/lib.rs",
+                    "-o",
+                ])
+                .arg(root.join("palmvi-check.rmeta"))
+                .arg("-L")
+                .arg(format!("dependency={}", deps.display()));
+            for name in [
+                "victory_pe",
+                "windows_sys",
+                "zlib_rs",
+                "victory_loader",
+                "victory_gpu",
+                "tracing",
+                "opus_pure",
+                "victory_formats",
+            ] {
+                let files: Vec<_> = fs::read_dir(&deps)
+                    .unwrap()
+                    .flatten()
+                    .map(|f| f.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(&format!("lib{name}-"))
+                            && p.extension().is_some_and(|e| e == "rmeta")
+                    })
+                    .collect();
+                assert_eq!(
+                    files.len(),
+                    1,
+                    "Expected one matching dependency for {name}"
+                );
+                rustc
+                    .arg("--extern")
+                    .arg(format!("{name}={}", files[0].display()));
+            }
+            rustc
+        } else {
+            let mut cargo = Command::new("cargo");
+            cargo
+                .current_dir(&root)
+                .args(["check", "--locked", "--offline", "-p", "victory-hle"]);
+            cargo
+        };
+        let out = command.output().unwrap();
+        adapter.restore().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

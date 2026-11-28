@@ -30,6 +30,7 @@ fn install_and_update_two_local_git_projects() {
         let mut child = Command::new(std::env::current_exe().unwrap());
         hide_window(&mut child);
         let result = child.env(FIXTURE, &root).env("LOCALAPPDATA", &root)
+            .env("GIT_ALLOW_PROTOCOL", "file")
             .args(["--exact", "project_jobs_tests::install_and_update_two_local_git_projects", "--ignored", "--nocapture"]).output();
         fs::remove_dir_all(&root).unwrap();
         let result = result.unwrap();
@@ -63,6 +64,14 @@ fn install_and_update_two_local_git_projects() {
             local_exe: None, archive_exe: None }
     };
     let first = fixture("fixture_a");
+    let first_source = root.join(&first.name);
+    let dependency = fixture("fixture_dependency");
+    let dependency_source = root.join(&dependency.name);
+    git(&first_source, &["submodule", "add", "-q", &dependency.repo, "vendor/dependency"]);
+    fs::write(first_source.join("src/main.rs"),
+        "fn main() { print!(\"{}\", include_str!(\"../vendor/dependency/src/main.rs\")); }").unwrap();
+    git(&first_source, &["add", "."]);
+    git(&first_source, &["commit", "-qm", "Use a file from a submodule"]);
     let mut second = fixture("fixture_b");
     // PortWatch also lists standalone workspaces without a victory package.
     second.custom = false;
@@ -70,7 +79,17 @@ fn install_and_update_two_local_git_projects() {
     let ctx = egui::Context::default();
     ui::click_library_build(&first, "Install");
     let before = installed_revision(&first.repo).unwrap();
-    git(&root.join(&first.name), &["commit", "--allow-empty", "-qm", "Update"]);
+    let installed_dependency = repo_dir(&first.repo).join("vendor/dependency");
+    let original_dependency = git(&dependency_source, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&installed_dependency, &["rev-parse", "HEAD"]), original_dependency);
+    fs::write(dependency_source.join("src/main.rs"), "fn main() { println!(\"updated\"); }").unwrap();
+    git(&dependency_source, &["commit", "-qam", "Update dependency"]);
+    let new_dependency = git(&dependency_source, &["rev-parse", "HEAD"]);
+    let submodule = first_source.join("vendor/dependency");
+    git(&submodule, &["fetch", "-q", "origin", &new_dependency]);
+    git(&submodule, &["checkout", "-q", &new_dependency]);
+    git(&first_source, &["add", "vendor/dependency"]);
+    git(&first_source, &["commit", "-qm", "Update dependency pin"]);
     let mut run_pair = |second_is_update| {
         let a = jobs.start(&first.repo, true, "Update").unwrap();
         let b = jobs.start(&second.repo, true, "Install or update").unwrap();
@@ -87,6 +106,8 @@ fn install_and_update_two_local_git_projects() {
     };
     let (updating, installing) = run_pair(false);
     assert_ne!(installed_revision(&first.repo).unwrap(), before);
+    assert_eq!(git(&installed_dependency, &["rev-parse", "HEAD"]), new_dependency);
+    assert!(updating.lock().unwrap().log.preview().contains("Downloading project submodules"));
     assert!(updating.lock().unwrap().log.preview().contains("Downloading the new version"));
     assert!(installing.lock().unwrap().log.preview().contains("Downloading the project"));
     assert!(!installing.lock().unwrap().log.preview().contains("Downloading the new version"));

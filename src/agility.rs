@@ -2,6 +2,8 @@ use crate::{run, stage, Job};
 use eframe::egui;
 use object::{read::pe::PeFile64, Architecture, Object};
 use serde_json::Value;
+mod project;
+use project::Package;
 use std::{
     fs,
     io::{Cursor, Read, Write},
@@ -11,35 +13,96 @@ use std::{
 };
 
 const SDK: u32 = 620;
-const HASH: &[u8; 32] = &[
-    0x70, 0xa6, 0xd4, 0x7d, 0x33, 0x5b, 0x4a, 0x15, 0x18, 0x05, 0x44, 0xc0, 0x1a, 0x35, 0xb8, 0x44,
-    0x74, 0x52, 0x2a, 0x36, 0x9d, 0xc5, 0x82, 0xd8, 0x5f, 0xe0, 0x57, 0x31, 0x3a, 0x3a, 0xea, 0xa0,
-];
-fn pinned(dll: &[u8]) -> bool {
-    ring::digest::digest(&ring::digest::SHA256, dll).as_ref() == HASH
+const DEFAULT_HASH: &str = "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0";
+fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
+    let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
+    expected.len() == 64
+        && hash
+            .as_ref()
+            .iter()
+            .zip(expected.as_bytes().chunks_exact(2))
+            .all(|(&byte, hex)| {
+                std::str::from_utf8(hex)
+                    .ok()
+                    .and_then(|v| u8::from_str_radix(v, 16).ok())
+                    == Some(byte)
+            })
 }
 
-fn download_core() -> Result<Vec<u8>, String> {
-    let response = ureq::get("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg")
-        .call().map_err(|e| format!("Downloading Microsoft's Windows 10 runtime: {e}"))?;
+fn pinned(dll: &[u8]) -> bool {
+    sha256_matches(dll, DEFAULT_HASH)
+}
+
+fn download_package(version: &str) -> Result<Vec<u8>, String> {
+    let url = format!("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/{version}/microsoft.direct3d.d3d12.{version}.nupkg");
+    let response = ureq::get(&url)
+        .call()
+        .map_err(|e| format!("Downloading Microsoft's Windows 10 runtime: {e}"))?;
     let mut bytes = Vec::new();
     response
         .into_reader()
         .take(64 << 20)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let mut package = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    let mut dll = Vec::new();
-    package
-        .by_name("build/native/bin/x64/D3D12Core.dll")
-        .map_err(|e| e.to_string())?
-        .take(16 << 20)
-        .read_to_end(&mut dll)
-        .map_err(|e| e.to_string())?;
-    if !pinned(&dll) {
-        return Err("Microsoft D3D12 runtime failed the upstream SHA-256 check.".into());
+    Ok(bytes)
+}
+
+struct Runtime {
+    dll: Vec<u8>,
+    license: Option<Vec<u8>>,
+}
+
+fn unpack(bytes: &[u8], pin: &Package) -> Result<Runtime, String> {
+    if pin
+        .archive_hash
+        .as_ref()
+        .is_some_and(|h| !sha256_matches(bytes, h))
+    {
+        return Err(format!(
+            "Microsoft.Direct3D.D3D12 {} failed the project's package SHA-256 check.",
+            pin.version
+        ));
     }
-    Ok(dll)
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut entry = |name: &str, limit: u64| -> Result<Vec<u8>, String> {
+        let mut file = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        if file.size() > limit {
+            return Err(format!("Oversize SDK package entry: {name}"));
+        }
+        let mut data = Vec::new();
+        file.by_ref()
+            .take(limit + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 != file.size() {
+            return Err(format!("Invalid SDK package entry: {name}"));
+        }
+        Ok(data)
+    };
+    let manifest = entry("Microsoft.Direct3D.D3D12.nuspec", 1 << 20)?;
+    if !String::from_utf8_lossy(&manifest).contains(&format!("<version>{}</version>", pin.version))
+    {
+        return Err(format!(
+            "The NuGet package does not declare version {}.",
+            pin.version
+        ));
+    }
+    let dll = entry("build/native/bin/x64/D3D12Core.dll", 32 << 20)?;
+    if !matches_version(&dll, pin.sdk)
+        || pin
+            .core_hash
+            .as_ref()
+            .is_some_and(|h| !sha256_matches(&dll, h))
+    {
+        return Err(format!(
+            "D3D12Core.dll from {} failed the x64 SDK version or DLL SHA-256 check.",
+            pin.version
+        ));
+    }
+    Ok(Runtime {
+        dll,
+        license: Some(entry("LICENSE.txt", 1 << 20)?),
+    })
 }
 
 #[cfg(windows)]
@@ -262,31 +325,76 @@ fn matches_version(bytes: &[u8], version: u32) -> bool {
     })
 }
 
-fn nuget_runtime(version: u32) -> Option<Vec<u8>> {
-    let packages = std::env::var_os("NUGET_PACKAGES")
+fn nuget_packages() -> Option<PathBuf> {
+    std::env::var_os("NUGET_PACKAGES")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".nuget/packages"))
-        })?;
-    let packages = fs::read_dir(packages.join("microsoft.direct3d.d3d12")).ok()?;
-    let mut versions: Vec<_> = packages
+        })
+        .map(|dir| dir.join("microsoft.direct3d.d3d12"))
+}
+
+fn local_nuget_runtime(sdk: u32, package: Option<&Package>) -> Option<(Runtime, String)> {
+    let root = nuget_packages()?;
+    let mut versions: Vec<_> = fs::read_dir(&root)
+        .ok()?
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name();
+            let name = entry.file_name().into_string().ok()?;
+            if package.is_some_and(|p| p.version != name) {
+                return None;
+            }
             let parts: Vec<u32> = name
-                .to_str()?
                 .split('.')
                 .map(str::parse)
                 .collect::<Result<_, _>>()
                 .ok()?;
-            (parts.len() == 3 && parts[1] == version).then(|| (parts, entry.path()))
+            (parts.len() == 3 && parts[1] == sdk).then_some((parts, entry.path()))
         })
         .collect();
     versions.sort_by(|a, b| b.0.cmp(&a.0));
     versions.into_iter().find_map(|(_, dir)| {
+        if let Some(pin) = package {
+            let path = dir.join(format!("microsoft.direct3d.d3d12.{}.nupkg", pin.version));
+            if let Some(runtime) = fs::read(path)
+                .ok()
+                .and_then(|bytes| unpack(&bytes, pin).ok())
+            {
+                return Some((runtime, format!("local NuGet {}", pin.version)));
+            }
+            pin.core_hash.as_ref()?;
+        }
         let dll = fs::read(dir.join("build/native/bin/x64/D3D12Core.dll")).ok()?;
-        (matches_version(&dll, version) && (version != SDK || pinned(&dll))).then_some(dll)
+        if !matches_version(&dll, sdk)
+            || package
+                .and_then(|p| p.core_hash.as_ref())
+                .is_some_and(|h| !sha256_matches(&dll, h))
+        {
+            return None;
+        }
+        Some((
+            Runtime {
+                dll,
+                license: fs::read(dir.join("LICENSE.txt")).ok(),
+            },
+            dir.display().to_string(),
+        ))
     })
+}
+
+fn package_runtime(pin: &Package, cache: &Path) -> Result<(Runtime, String), String> {
+    let cached = cache.join(format!("microsoft.direct3d.d3d12.{}.nupkg", pin.version));
+    if let Some(runtime) = fs::read(&cached)
+        .ok()
+        .and_then(|bytes| unpack(&bytes, pin).ok())
+    {
+        return Ok((runtime, format!("verified PalmVI cache ({})", pin.version)));
+    }
+    let bytes = download_package(&pin.version)?;
+    let runtime = unpack(&bytes, pin)?;
+    fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    save_atomic(&cached, &bytes)?;
+    Ok((runtime, format!("Microsoft NuGet ({})", pin.version)))
 }
 
 fn stage_runtime(
@@ -294,18 +402,30 @@ fn stage_runtime(
     sdk: &Declaration,
     project_dirs: &[&Path],
     cache: &Path,
+    pin: Option<&Package>,
 ) -> Result<String, String> {
+    if let Some(pin) = pin {
+        if pin.sdk != sdk.version {
+            return Err(format!("The executable exports SDK {}, but the project pins Microsoft.Direct3D.D3D12 {}. Rebuild with matching Agility declarations.", sdk.version, pin.version));
+        }
+    }
     let dir = runtime_folder(
         exe.parent().ok_or("Missing executable directory")?,
         &sdk.directory,
     )?;
     let dest = dir.join("D3D12Core.dll");
-    // The original NVIDIA RT setup pins this exact Microsoft redistributable.
-    let require_pin = sdk.version == SDK
+    let default_package = Package::default_runtime();
+    let package = pin.or_else(|| (sdk.version == SDK).then_some(&default_package));
+    let require_default_hash = pin.is_none()
+        && sdk.version == SDK
         && project_dirs
             .iter()
             .any(|dir| crate::nvidia_rt::supported(dir));
-    let accepts = |dll: &[u8]| matches_version(dll, sdk.version) && (!require_pin || pinned(dll));
+    let accepts = |dll: &[u8]| {
+        matches_version(dll, sdk.version)
+            && (!require_default_hash || pinned(dll))
+            && pin.is_none_or(|p| p.core_hash.as_ref().is_some_and(|h| sha256_matches(dll, h)))
+    };
     if fs::read(&dest).is_ok_and(|dll| accepts(&dll)) {
         return Ok(format!(
             "Verified existing SDK {} at {}",
@@ -323,26 +443,38 @@ fn stage_runtime(
         )
         .find_map(|path| {
             let dll = fs::read(&path).ok()?;
-            accepts(&dll).then_some((dll, path))
+            if !accepts(&dll) {
+                return None;
+            }
+            let license = fs::read(path.with_file_name("microsoft-d3d12-license.txt")).ok();
+            Some((Runtime { dll, license }, path.display().to_string()))
         });
-    let (dll, source) = if let Some((dll, path)) = supplied {
-        (dll, path.display().to_string())
-    } else if let Some(dll) = nuget_runtime(sdk.version) {
-        (dll, "local NuGet package".to_owned())
-    } else if sdk.version == SDK {
-        let cached = cache.join("1.620.2-x64/D3D12Core.dll");
-        if let Some(bytes) = fs::read(&cached).ok().filter(|dll| pinned(dll)) {
-            (bytes, "verified PalmVI cache".to_owned())
+    let (runtime, source) = if let Some(local) =
+        supplied.or_else(|| local_nuget_runtime(sdk.version, package))
+    {
+        local
+    } else if let Some(pin) = package {
+        // Older PalmVI installations cached only the verified 1.620.2 DLL.
+        let legacy = cache.join("1.620.2-x64/D3D12Core.dll");
+        if let Some(dll) = (pin == &default_package)
+            .then(|| fs::read(legacy).ok())
+            .flatten()
+            .filter(|dll| pinned(dll) && accepts(dll))
+        {
+            (
+                Runtime { dll, license: None },
+                "verified PalmVI cache (1.620.2)".to_owned(),
+            )
         } else {
-            let bytes = download_core()?;
-            fs::create_dir_all(cached.parent().unwrap()).map_err(|e| e.to_string())?;
-            save_atomic(&cached, &bytes)?;
-            (bytes, "Microsoft NuGet".to_owned())
+            package_runtime(pin, cache)?
         }
     } else {
         return Err(format!("This project declares Agility SDK {}. Install its matching x64 Microsoft.Direct3D.D3D12 NuGet package or place its D3D12Core.dll in {} and reinstall.", sdk.version, dir.display()));
     };
-    save_atomic(&dest, &dll)?;
+    if let Some(license) = runtime.license {
+        save_atomic(&dir.join("microsoft-d3d12-license.txt"), &license)?;
+    }
+    save_atomic(&dest, &runtime.dll)?;
     Ok(format!(
         "Installed SDK {} from {source} at {}",
         sdk.version,
@@ -361,11 +493,32 @@ fn relink(
     ctx: &egui::Context,
     build: &Command,
     target: &Path,
+    version: u32,
 ) -> Result<(), String> {
-    let obj = target.join("palmvi-agility-620.obj");
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/agility.obj"));
-    if fs::read(&obj).ok().as_deref() != Some(bytes.as_slice()) {
-        save_atomic(&obj, bytes)?;
+    let obj = target.join(format!("palmvi-agility-{version}.obj"));
+    if version == SDK {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/agility.obj"));
+        if fs::read(&obj).ok().as_deref() != Some(bytes.as_slice()) {
+            save_atomic(&obj, bytes)?;
+        }
+    } else {
+        let scratch = tempfile::tempdir_in(target).map_err(|e| e.to_string())?;
+        let source = scratch.path().join("agility.c");
+        fs::write(&source, include_bytes!("../data/agility.c")).map_err(|e| e.to_string())?;
+        let mut cl = find_msvc_tools::find("x86_64-pc-windows-msvc", "cl.exe")
+            .unwrap_or_else(|| Command::new("cl.exe"));
+        run(
+            job,
+            ctx,
+            cl.current_dir(scratch.path())
+                .args(["/nologo", "/c", "/Zl"])
+                .arg(format!("/DPALMVI_AGILITY_VERSION={version}"))
+                .arg("agility.c"),
+        )?;
+        save_atomic(
+            &obj,
+            &fs::read(scratch.path().join("agility.obj")).map_err(|e| e.to_string())?,
+        )?;
     }
     // rustc applies the extra linker input to this binary only. Keep Cargo's
     // lockfile, diagnostics features, profile and upstream build scripts intact.
@@ -394,7 +547,13 @@ fn relink(
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-fn relink(_: &Arc<Mutex<Job>>, _: &egui::Context, _: &Command, _: &Path) -> Result<(), String> {
+fn relink(
+    _: &Arc<Mutex<Job>>,
+    _: &egui::Context,
+    _: &Command,
+    _: &Path,
+    _: u32,
+) -> Result<(), String> {
     Err("Adding SDK declarations requires the Windows x64 MSVC build of PalmVI.".into())
 }
 
@@ -407,6 +566,15 @@ pub(super) fn configure(
     repo: &Path,
 ) -> Result<(), String> {
     stage(job, ctx, "Checking Windows 10 Direct3D 12 support");
+    let workspace = build.get_current_dir().ok_or("Missing project directory")?;
+    let dirs = [workspace, repo];
+    let pin = project::detect(&dirs)?;
+    if let Some(pin) = &pin {
+        job.lock().unwrap().log.push(format!(
+            "Project requests Microsoft.Direct3D.D3D12 {}.",
+            pin.version
+        ));
+    }
     let sdk = match inspect(exe)? {
         Some(sdk) => sdk,
         None => {
@@ -415,16 +583,16 @@ pub(super) fn configure(
                 ctx,
                 "Linking Windows 10 Agility support into victory.exe",
             );
-            relink(job, ctx, build, target)?;
+            relink(job, ctx, build, target, pin.as_ref().map_or(SDK, |p| p.sdk))?;
             inspect(exe)?.ok_or("The linked executable still lacks the Agility SDK exports.")?
         }
     };
-    let workspace = build.get_current_dir().ok_or("Missing project directory")?;
     let message = stage_runtime(
         exe,
         &sdk,
-        &[workspace, repo],
+        &dirs,
         &crate::workspace().join("runtimes/agility"),
+        pin.as_ref(),
     )?;
     job.lock().unwrap().log.push(message);
     Ok(())
@@ -433,6 +601,79 @@ pub(super) fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_project_and_executable_versions_preserve_installed_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("D3D12Core.dll");
+        fs::write(&dest, b"original").unwrap();
+        let declared = Declaration {
+            version: 614,
+            directory: ".".into(),
+        };
+        assert!(stage_runtime(
+            &root.path().join("fixture.exe"),
+            &declared,
+            &[],
+            root.path(),
+            Some(&Package::default_runtime())
+        )
+        .unwrap_err()
+        .contains("exports SDK 614"));
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+    }
+
+    #[test]
+    #[ignore = "requires a project with get-d3d12.ps1 and the corresponding Microsoft NuGet package"]
+    fn installs_real_pinned_runtime_and_license_offline() {
+        let repo = PathBuf::from(std::env::var_os("PALMVI_TEST_AGILITY_REPO").unwrap());
+        let archive = fs::read(std::env::var_os("PALMVI_TEST_AGILITY_PACKAGE").unwrap()).unwrap();
+        let pin = project::detect(&[&repo]).unwrap().unwrap();
+        let check = unpack(&archive, &pin).unwrap();
+        assert!(check.license.as_ref().is_some_and(|l| !l.is_empty()));
+        let bogus = Some("ff".repeat(32));
+        assert!(unpack(
+            &archive,
+            &Package {
+                archive_hash: bogus.clone(),
+                ..pin.clone()
+            }
+        )
+        .err()
+        .unwrap()
+        .contains("package SHA-256"));
+        assert!(unpack(
+            &archive,
+            &Package {
+                core_hash: bogus,
+                ..pin.clone()
+            }
+        )
+        .err()
+        .unwrap()
+        .contains("DLL SHA-256"));
+        let root = tempfile::tempdir().unwrap();
+        let cached = root
+            .path()
+            .join(format!("microsoft.direct3d.d3d12.{}.nupkg", pin.version));
+        fs::write(cached, archive).unwrap();
+        let exe = root.path().join("fixture.exe");
+        let sdk = Declaration {
+            version: pin.sdk,
+            directory: "D3D12".into(),
+        };
+        let install = || stage_runtime(&exe, &sdk, &[], root.path(), Some(&pin)).unwrap();
+        install();
+        assert_eq!(
+            fs::read(root.path().join("D3D12/D3D12Core.dll")).unwrap(),
+            check.dll
+        );
+        assert_eq!(
+            fs::read(root.path().join("D3D12/microsoft-d3d12-license.txt")).unwrap(),
+            check.license.unwrap()
+        );
+        assert!(install().contains("Verified existing"));
+    }
 
     #[test]
     fn detects_renderer_and_native_feature_separately() {
@@ -523,7 +764,7 @@ mod tests {
             .as_str()
             .is_some_and(|s| Path::new(s) == exe)));
         assert_eq!(inspect(&exe).unwrap(), None);
-        relink(&job, &ctx, &cargo, &target).unwrap();
+        relink(&job, &ctx, &cargo, &target, SDK).unwrap();
         let sdk = inspect(&exe).unwrap().unwrap();
         assert_eq!(sdk.version, SDK);
         assert_eq!(sdk.directory, Path::new(r".\D3D12"));
@@ -537,13 +778,15 @@ mod tests {
             let cache = root.path().join("cache");
             fs::create_dir_all(cache.join("1.620.2-x64")).unwrap();
             fs::write(cache.join("1.620.2-x64/D3D12Core.dll"), &bytes).unwrap();
-            stage_runtime(&exe, &sdk, &[root.path()], &cache).unwrap();
+            stage_runtime(&exe, &sdk, &[root.path()], &cache, None).unwrap();
             assert_eq!(
                 fs::read(profile.join("D3D12/D3D12Core.dll")).unwrap(),
                 bytes
             );
         }
 
+        relink(&job, &ctx, &cargo, &target, 614).unwrap();
+        assert_eq!(inspect(&exe).unwrap().unwrap().version, 614);
         cargo.args(["--features", "agility"]);
         run_fixture(&mut cargo);
         let declared = inspect(&exe).unwrap().unwrap();
@@ -559,9 +802,9 @@ mod tests {
         fs::create_dir(root.path().join("D3D12")).unwrap();
         fs::write(root.path().join("D3D12/D3D12Core.dll"), &dll).unwrap();
         let cache = root.path().join("unused-cache");
-        stage_runtime(&exe, &declared, &[&workspace, root.path()], &cache).unwrap();
+        stage_runtime(&exe, &declared, &[&workspace, root.path()], &cache, None).unwrap();
         assert_eq!(fs::read(profile.join("D3D12Core.dll")).unwrap(), dll);
-        assert!(stage_runtime(&exe, &declared, &[root.path()], &cache)
+        assert!(stage_runtime(&exe, &declared, &[root.path()], &cache, None)
             .unwrap()
             .contains("Verified existing"));
         assert!(!cache.exists());

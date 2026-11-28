@@ -5,15 +5,54 @@
 
 use crate::theme::{self, glyph, Look, Size, Stat};
 use crate::{default_workspace, parse_git_repo, project_installed, project_key, rust_install, search_drives, slides, tools, workspace};
-use crate::{AddRepo, App, GraphicsSettings, Kind, OutputResolution, Project, ProjectCheckFeedback, View};
+use crate::{AddRepo, App, GraphicsSettings, Kind, OutputResolution, Project, ProjectCheckFeedback, RepoState, View};
 use eframe::egui::{self, vec2, Align, Color32, Frame, Label, Layout, Margin, RichText, Sense, Stroke, Ui};
 use std::time::Duration;
+mod project_setup;
+mod controller_map;
+mod controls;
 
-fn fps_filter(ui: &mut Ui, include_exact_60: &mut bool) {
-    let mut exclude = !*include_exact_60;
-    if ui.checkbox(&mut exclude, "Exclude exactly 60 FPS")
-        .on_hover_text("Applies to all project averages and Library sorting. Uses readings collected since this filter was added.")
-        .changed() { *include_exact_60 = !exclude; }
+fn draw_cutoff_control(ui: &mut Ui, saved: &mut crate::Saved, project: Option<&str>) {
+    let global = saved.global_draw_cutoff();
+    let override_value = if let Some(key) = project {
+        let setting = &mut saved.project_launch.entry(key.to_owned()).or_default().draw_cutoff;
+        let mut custom = setting.is_some();
+        if ui.checkbox(&mut custom, "Customize cutoff for this project").changed() {
+            *setting = custom.then_some(global);
+        }
+        if !custom {
+            note(ui, &format!("Using global cutoff · above {global} draws/frame"));
+            return;
+        }
+        setting
+    } else {
+        &mut saved.draw_cutoff
+    };
+    let mut value = override_value.unwrap_or(global).min(crate::play_stats::MAX_DRAW_CUTOFF);
+    ui.horizontal(|ui| {
+        ui.label("Count frames above");
+        if ui.add(egui::DragValue::new(&mut value).range(0..=crate::play_stats::MAX_DRAW_CUTOFF).suffix(" draws/frame")).changed() {
+            *override_value = Some(value);
+        }
+    });
+}
+
+fn measurement_options(ui: &mut Ui, saved: &mut crate::Saved, project: Option<&str>) {
+    let mut mode = if saved.gameplay_samples_only {2} else if saved.show_unfiltered_draws {1} else {0};
+    for (id,label) in ["Automatic · gameplay and cutscenes","All renderer readings","Timed gameplay samples"].into_iter().enumerate() {
+        ui.radio_value(&mut mode,id,label);
+    }
+    saved.gameplay_samples_only = mode == 2;
+    saved.show_unfiltered_draws = mode == 1;
+    if mode == 0 {
+        draw_cutoff_control(ui, saved, project);
+        note(ui,"Estimated from draw count. Requires window metrics or renderer logs with draws.");
+    }
+}
+fn measured_averages(saved: &crate::Saved) -> std::collections::BTreeMap<String,f64> {
+    if saved.gameplay_samples_only { saved.play_stats.gameplay_averages() }
+    else if saved.show_unfiltered_draws { saved.play_stats.averages() }
+    else { saved.play_stats.draw_averages(|key| saved.draw_cutoff_for_key(key)) }
 }
 
 fn profile_stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, options: bool) -> egui::Response {
@@ -34,6 +73,7 @@ fn profile_stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, options:
 #[cfg(test)]
 pub(crate) use studio::tests::click_library_build;
 mod studio;
+mod log_text;
 pub(crate) use studio::{Appearance, Studio, MIDNIGHT};
 mod save_picker;
 mod launch_presets;
@@ -41,6 +81,7 @@ mod launch_presets;
 pub(crate) use save_picker::SavePicker;
 mod play_preset_picker;
 mod native_settings;
+mod f1_settings;
 pub(crate) use native_settings::NativeSetup;
 pub(crate) use play_preset_picker::PlayPresetPicker;
 
@@ -193,7 +234,44 @@ fn short_stage(stage: &str) -> &'static str {
     }
 }
 
+fn installed_for_actions(p: &Project, state: Option<&RepoState>) -> bool {
+    state.is_some_and(|s| s.installed)
+        || (state.is_none_or(|s| s.checking.is_some())
+            && (p.archive_program().is_some_and(|exe| exe.is_file())
+                || p.local_exe.as_ref().is_some_and(|exe| std::path::Path::new(exe).is_file())
+                || (p.is_git() && project_installed(&p.repo))))
+}
+
 impl App {
+    // PortWatch projects can belong to the library via a pin without a custom import.
+    fn can_remove_repo(&self, p: &Project) -> bool {
+        (self.saved.custom.iter().any(|q| q.repo == p.repo) || self.saved.pinned.contains(&p.repo))
+            && self.blocking_job(&p.repo, true).is_none()
+            && !self.project_jobs.get(&p.repo).is_some_and(|j| j.lock().unwrap().pending_project_change())
+    }
+
+    fn request_repo_removal(&mut self, p: &Project, installed: bool, ctx: &egui::Context) {
+        self.studio.confirm_remove_repo = Some(studio::RemoveRepo {
+            repo: p.repo.clone(),
+            opened_at: ctx.input(|i| i.time),
+            installed,
+        });
+    }
+
+    fn forget_library_entry(&mut self, repo: &str) {
+        self.saved.custom.retain(|p| p.repo != repo);
+        self.saved.known_projects.retain(|p| p.repo != repo);
+        self.saved.pinned.retain(|r| r != repo);
+        self.saved.later.retain(|(r, _)| r != repo);
+        if let Some(profile) = self.saved.project_launch.get_mut(&project_key(repo)) {
+            profile.pending_setup = false;
+        }
+        self.repos.lock().unwrap().remove(repo);
+        if self.saved.selected.as_deref() == Some(repo) {
+            self.saved.selected = None;
+            if self.view == View::Projects { self.view = View::Library; }
+        }
+    }
     fn screenshot_alias(&self, repo: &str) -> Option<(String, String)> {
         let projects = self.screenshot_projects.as_ref()?;
         let index = projects.iter().position(|project| project == repo).map_or(projects.len() + 1, |i| i + 1);
@@ -326,10 +404,7 @@ impl App {
             }
         };
         // While the first look runs, what is on disk already says installed or not.
-        let installed = st.installed || (st.checking.is_some() && (
-            p.archive_program().is_some_and(|exe| exe.is_file())
-            || (p.is_git() && project_installed(&p.repo))
-        ));
+        let installed = installed_for_actions(p, Some(&st));
         let blocker = self.blocking_job(&p.repo, !installed);
         let running = blocker.is_some();
         let stage=blocker.map(|job|job.lock().unwrap().stage.clone()).unwrap_or_default();
@@ -361,6 +436,15 @@ impl App {
                         if let Some(when)=a.last_run.and_then(crate::build_activity::local_time){ui.label(RichText::new(format!("Last run {when}")).small().color(theme::muted()));}
                     }
                 });
+                if installed && victory && p.local_exe.as_ref().is_none_or(|exe| crate::build_zip::is_victory(std::path::Path::new(exe))) {
+                    if theme::small(ui, Look::Secondary, Some(glyph::WARM), "Warm shaders", !running && self.files_ok())
+                        .on_hover_text("Run this project's shader warm-up").clicked() {
+                        self.start(ctx, p.clone(), Kind::Warm);
+                    }
+                } else if !installed && self.can_remove_repo(p)
+                    && theme::small(ui, Look::Danger, Some(glyph::DELETE), "Remove repo", true).clicked() {
+                    self.request_repo_removal(p, false, ctx);
+                }
             });
             ui.allocate_ui_with_layout(vec2(controls_width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(controls_width);
@@ -417,19 +501,28 @@ impl App {
 
     fn profile_stat_cards(&mut self, ui: &mut Ui, p: &Project) {
         let key = project_key(&p.repo);
-        let stats = self.saved.play_stats.profile(&key, self.saved.include_exact_60_fps);
-        let avg = stats.as_ref().and_then(|s| s.average_fps);
+        let stats = self.saved.play_stats.profile(&key);
+        let avg = measured_averages(&self.saved).get(&key).copied();
         let fps = avg.map_or_else(|| "—".into(), |v| format!("{v:.1} FPS"));
         let playtime = stats.as_ref().map_or("0m", |s| s.playtime.as_str());
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let card_width = (ui.available_width() - gap) / 2.0;
-            let card = profile_stat_card(ui, card_width, "AVERAGE FPS", &fps, true);
+            let card = profile_stat_card(ui, card_width, if self.saved.gameplay_samples_only {"GAMEPLAY FPS"} else {"AVERAGE FPS"}, &fps, true);
             let popup = ui.make_persistent_id(("fps-options", &key));
             if card.clicked() { ui.memory_mut(|m| m.toggle_popup(popup)); }
             egui::popup_below_widget(ui, popup, &card, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                fps_filter(ui, &mut self.saved.include_exact_60_fps);
+                measurement_options(ui,&mut self.saved,Some(&key));
+                if stats.as_ref().is_some_and(|s| s.playing) {
+                    if let Some(label) = self.saved.play_stats.capture_label(&key) {
+                        ui.label(label);
+                        if ui.button("Stop sampling").clicked() { self.saved.play_stats.set_capture(&key, false); }
+                    } else if ui.button("Sample 30s of gameplay").on_hover_text("Return to the game within 8 seconds and stay in gameplay for 30 seconds.").clicked() {
+                        self.saved.gameplay_samples_only = true;
+                        self.saved.play_stats.set_capture(&key, true);
+                    }
+                } else { note(ui, "Start a project to record a gameplay sample."); }
                 ui.separator();
                 if ui.button("Reset FPS average").clicked() {
                     self.saved.play_stats.reset_fps(&key);
@@ -439,7 +532,10 @@ impl App {
             profile_stat_card(ui, card_width, "PLAYTIME", playtime, false);
         });
         if let Some(stats) = stats.as_ref().filter(|s| s.playing) {
-            let live = stats.latest_fps.map_or_else(|| "Waiting for FPS".into(), |f| format!("Live {f:.1} FPS"));
+            let live = if let Some(w) = stats.window {
+                let fg = w.displayed.map_or_else(|| "No FG rate reported".into(), |f|format!("FG on · {f:.0} displayed FPS"));
+                format!("{:.0} base FPS · {fg} · {} draws/frame",w.base,w.draws)
+            } else { stats.latest_fps.map_or_else(|| "Waiting for FPS".into(), |f| format!("Live {f:.1} base FPS")) };
             note(ui, &live);
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
@@ -488,36 +584,57 @@ impl App {
         let installed=self.state_of(&p.repo).is_some_and(|s|s.installed);
         let running=self.blocking_job(&p.repo,false).is_some();
         let install_blocked=self.blocking_job(&p.repo,true).is_some();
-        if installed && p.local_exe.is_none(){ui.horizontal_wrapped(|ui|{
-            if crate::nvidia_rt::supported(&crate::project_script_root(p))
-                && theme::small(ui,Look::Secondary,Some(glyph::DOWNLOAD),"Install NVIDIA DLSS files",!running).on_hover_text("Download optional Streamline files from NVIDIA for DLSS and frame generation. Shared by this fork’s native launcher.").clicked(){
-                self.start(ctx,p.clone(),Kind::InstallDlss);
-            }
-            if !p.runs_standalone() && theme::small(ui,Look::Ghost,Some(glyph::WARM),"Warm up shaders",!running&&self.files_ok()).clicked(){self.start(ctx,p.clone(),Kind::Warm);}
-            if p.is_git() && theme::small(ui,Look::Secondary,Some(glyph::REPAIR),"Reinstall",!install_blocked).clicked(){self.start(ctx,p.clone(),Kind::Install);}
-            if theme::small(ui,Look::Danger,Some(glyph::DELETE),"Uninstall",!running).clicked(){self.confirm_uninstall=Some(p.repo.clone());}
-        });}
+        if self.screenshot_projects.is_none() {
+            self.project_checklist(ui,ctx,p,installed,running);
+            self.project_storage(ui,ctx,p,running);
+            ui.add_space(8.0);
+        }
+        let uses_shaders = installed && !p.runs_standalone();
+        let root = workspace();
+        let has_old_shaders = !installed && root.join("cache").join(crate::slug(&p.repo)).join("shaders").is_dir();
+        let clear = ui.make_persistent_id(("clear-project-shaders", root, &p.repo));
+        let managed_install = installed && p.local_exe.is_none();
+        if managed_install || uses_shaders || has_old_shaders {
+            ui.horizontal_wrapped(|ui| {
+                if uses_shaders && managed_install && theme::small(ui, Look::Ghost, Some(glyph::WARM), "Warm up shaders", !running && self.files_ok()).clicked() {
+                    self.start(ctx, p.clone(), Kind::Warm);
+                }
+                if (uses_shaders || has_old_shaders) && theme::small(ui, Look::Secondary, Some(glyph::DELETE), "Clear shader cache", !running).clicked() {
+                    ui.data_mut(|d| d.insert_temp(clear, true));
+                }
+                if managed_install {
+                    if p.is_git() && theme::small(ui, Look::Secondary, Some(glyph::REPAIR), "Reinstall", !install_blocked).clicked() {
+                        self.start(ctx, p.clone(), Kind::Install);
+                    }
+                    if theme::small(ui, Look::Danger, Some(glyph::DELETE), "Uninstall", !running).clicked() {
+                        self.confirm_uninstall = Some(p.repo.clone());
+                    }
+                }
+            });
+        }
+        if ui.data(|d| d.get_temp::<bool>(clear).unwrap_or_default()) {
+            note(ui, "Clear this project’s PalmVI shader cache? Its shaders will rebuild during play or warm-up.");
+            ui.horizontal_wrapped(|ui| {
+                if theme::small(ui, Look::Danger, None, "Clear shaders", !running).clicked() {
+                    ui.data_mut(|d| d.remove::<bool>(clear));
+                    self.start(ctx, p.clone(), Kind::ClearShaders);
+                }
+                if ui.button("Cancel").clicked() { ui.data_mut(|d| d.remove::<bool>(clear)); }
+            });
+        }
         if p.archive_exe.is_some(){return;}
         if p.custom {
             ui.add_space(18.0);
-            let mut remove = false;
             theme::callout(ui, theme::warn(), glyph::WARNING, |ui| {
                 wrapped(
                     ui,
                     "You added this repo by link. PalmVI downloads, builds and runs its code on your PC, so keep only repos from people you trust.",
                     theme::blush(),
                 );
-                if theme::small(ui, Look::Danger, Some(glyph::DELETE), "Remove from list", true).clicked() {
-                    remove = true;
+                if installed && self.can_remove_repo(p) && theme::small(ui, Look::Danger, Some(glyph::DELETE), "Remove from list", true).clicked() {
+                    self.request_repo_removal(p, true, ctx);
                 }
             });
-            if remove {
-                self.saved.custom.retain(|q| q.repo != p.repo);
-                self.saved.pinned.retain(|r|r!=&p.repo);
-                self.view=View::Library;
-                self.saved.selected = None;
-                return;
-            }
         }
 
         let tracker = self.projects.lock().unwrap();
@@ -582,15 +699,17 @@ impl App {
     fn profile_tabs(&mut self, ui: &mut Ui, ctx: &egui::Context, project: &Project) -> usize {
         let id=egui::Id::new(profile_tab_key(&project.repo));
         let mut tab=ctx.data(|d|d.get_temp::<usize>(id)).unwrap_or(0);
-        let tabs=["Overview","Graphics","Launch settings","Live logs","Notes","Installation"].iter().enumerate()
-            .filter(|(i,_)|*i!=1||!project.runs_standalone()).map(|(i,s)|(i,s.to_string())).collect::<Vec<_>>();
+        let tabs = [(0,"Overview"), (1,"Graphics"), (6,"Controls"), (2,"Launch settings"), (3,"Live logs"), (4,"Notes"), (5,"Installation")]
+            .into_iter().filter(|(i,_)| *i != 1 || !project.runs_standalone())
+            .map(|(i,s)| (i,s.to_owned())).collect::<Vec<_>>();
         if let Some(next)=studio::widgets::tab_row(ui,&tabs,tab){tab=next;self.switch_tab(ctx,&project.repo,tab);}
         tab
     }
 
     fn profile_tab_content(&mut self, ui: &mut Ui, ctx: &egui::Context, project: &Project, tab: usize) {
         match tab {
-            1|2|3|4 if self.screenshot_projects.is_some()=>note(ui,"Hidden in sharing mode."),
+            1|2|3|4|6 if self.screenshot_projects.is_some()=>note(ui,"Hidden in sharing mode."),
+            6=>self.input_profile(ui,project),
             1=>theme::card(ui,18.0,|ui|self.project_graphics_menu(ui,project)),
             2=>self.project_launch_card(ui,project),
             3=>theme::card(ui,18.0,|ui|self.activity(ui,&project.repo)),
@@ -603,7 +722,8 @@ impl App {
         }
         let key = project_key(&project.repo);
         if self.saved.project_launch.get(&key).is_some_and(|launch| {
-            launch.args.is_none() && launch.switches.is_none() && launch.graphics.is_none()
+            launch.args.is_none() && launch.switches.is_none() && launch.graphics.is_none() && launch.draw_cutoff.is_none() && launch.framegen_startup.is_none()
+                && launch.controller.is_none()
                 && !launch.pending_setup && !launch.nvidia_defaults_initialized && launch.notes.is_empty() && !launch.has_confirmed_preset() && launch.reviewed_script_revision.is_none()
         }) {
             self.saved.project_launch.remove(&key);
@@ -621,20 +741,41 @@ impl App {
         graphics_controls(ui,&mut graphics,crate::nvidia_rt::supported(&crate::project_script_root(project)));
         if before!=graphics{launch.graphics=Some(graphics);}
         if launch.graphics.is_some() && ui.button(if launch.uses_scarlet_fps(){"Use script defaults"}else{"Use global settings"}).clicked(){launch.graphics=None;}
+        let root = crate::project_script_root(project);
+        if crate::nvidia_rt::supported(&root) || crate::nvidia_rt::has_overlay_player(&root) {
+            ui.separator();
+            let global = self.saved.framegen_startup;
+            let current = launch.framegen_startup.unwrap_or(global);
+            if let Some(mode) = native_settings::framegen_startup(ui, current) {
+                launch.framegen_startup = Some(mode);
+            }
+            if launch.framegen_startup.is_some() {
+                if theme::small(ui, Look::Ghost, None, "Use global frame generation setting", true).clicked() {
+                    launch.framegen_startup = None;
+                }
+            } else {
+                note(ui, "Using global setting");
+            }
+        }
+        ui.separator();
+        ui.heading("Automatic FPS cutoff");
+        draw_cutoff_control(ui, &mut self.saved, Some(&project_key(&project.repo)));
     }
 
     fn project_launch_card(&mut self, ui: &mut Ui, project: &Project) {
         let native_nvidia = crate::nvidia_rt::supported(&crate::project_script_root(project));
         let inherited_graphics = self.saved.default_graphics();
         let revision = self.state_of(&project.repo).and_then(|s| s.built);
-        let can_rescan = !native_nvidia && self.blocking_job(&project.repo, true).is_none() && crate::project_script_root(project).is_dir();
+        self.project_controls(ui,project,revision.as_deref());
+        let idle = self.blocking_job(&project.repo, true).is_none();
+        let can_rescan = !native_nvidia && idle && crate::project_script_root(project).is_dir();
         let global_args = &self.saved.launch_args;
         let global_switches = &self.saved.extra_env;
         let key = project_key(&project.repo);
         let launch = self.saved.project_launch.entry(key.clone()).or_default();
         let open_manager = ui.push_id(key, |ui| {
             launch_presets::show(ui, &mut self.saved.launch_presets, launch, global_args, global_switches, project,
-                revision.as_deref(), can_rescan, native_nvidia.then_some(inherited_graphics), inherited_graphics)
+                revision.as_deref(), can_rescan, idle, native_nvidia.then_some(inherited_graphics), inherited_graphics)
         }).inner;
         if open_manager { self.view = View::Presets; }
     }
@@ -695,17 +836,28 @@ impl App {
         });
         if !has_log || !self.show_log {
             theme::glass_frame(ui, 7.0, 14.0, theme::bg(), |ui|{
-                ui.set_min_size(vec2(ui.available_width(),if self.log_expanded{(ui.ctx().screen_rect().height()-370.0).max(280.0)}else{118.0}));
+                ui.set_min_size(vec2(ui.available_width(),118.0));
                 ui.label(RichText::new(if has_log{"Log hidden"}else{"Output will appear here when the project runs."}).font(theme::mono(12.0)).color(theme::muted()));
             });
         }
         if has_log && self.show_log {
             ui.add_space(6.0);
-            let log = job.lock().unwrap().log.preview();
-            ui.horizontal_wrapped(|ui| {
-                let label = if self.log_expanded { "Collapse" } else { "Expand" };
-                if theme::small(ui, Look::Ghost, None, label, true).clicked() {
-                    self.log_expanded = !self.log_expanded;
+            let dedicated_tab = ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::new(profile_tab_key(repo)))) == Some(3);
+            let height = if dedicated_tab { (ui.available_height() - 80.0).max(240.0).min(ui.ctx().screen_rect().height()) } else { 240.0 };
+            self.log_viewer(ui, &job, height, false);
+        }
+        if self.view!=View::Activity && ui.button("Previous session logs").clicked(){self.view=View::Activity;}
+    }
+
+    fn log_viewer(&mut self, ui: &mut Ui, job: &crate::JobHandle, height: f32, expanded: bool) {
+        let log = job.lock().unwrap().log.preview();
+        ui.horizontal_wrapped(|ui| {
+                if expanded {
+                    if theme::small(ui, Look::Secondary, None, "Collapse", true).clicked() {
+                        self.expanded_log = None;
+                    }
+                } else if theme::small(ui, Look::Secondary, None, "Expand", true).clicked() {
+                    self.expanded_log = Some((job.clone(), ui.input(|i| i.time)));
                 }
                 if theme::small(ui, Look::Ghost, Some(glyph::COPY), "Copy log", true).clicked() {
                     ui.ctx().copy_text(log.clone());
@@ -713,7 +865,7 @@ impl App {
                 }
                 if theme::small(ui, Look::Ghost, None, "Export log…", true).clicked() {
                     if let Some(path) = rfd::FileDialog::new().set_title("Export Activity log")
-                        .set_file_name("mandyhub.log").save_file()
+                        .set_file_name("palmvi.log").save_file()
                     {
                         self.log_export_status = Some(match job.lock().unwrap().log.export(&path) {
                             Ok(()) => ("Log exported.".into(), false),
@@ -725,25 +877,10 @@ impl App {
             if let Some((message, error)) = &self.log_export_status {
                 wrapped(ui, message, if *error { theme::bad() } else { theme::muted() });
             }
-            let height = if self.log_expanded { (ui.ctx().screen_rect().height() - 190.0).max(320.0) } else { 240.0 };
             theme::glass_frame(ui, theme::R, 14.0, theme::deep(), |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt("log").max_height(height).stick_to_bottom(true).auto_shrink([false, true]).show(
-                        ui,
-                        |ui| {
-                            ui.set_min_height(height.min(ui.ctx().screen_rect().height()*0.55));
-                            let mut text = log.as_str();
-                            ui.add(egui::TextEdit::multiline(&mut text)
-                                .id_salt("activity-log-text")
-                                .font(theme::mono(12.0))
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(1)
-                                .frame(false));
-                        },
-                    );
+                    log_text::show(ui, &log, height, true);
                 });
-        }
-        if self.view!=View::Activity && ui.button("Previous session logs").clicked(){self.view=View::Activity;}
     }
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -825,8 +962,23 @@ impl App {
                 self.saved.bright_shadows = graphics.bright_shadows;
                 self.saved.fullscreen = graphics.fullscreen;
                 self.saved.output=graphics.output;
+                ui.separator();
+                if let Some(mode) = native_settings::framegen_startup(ui, self.saved.framegen_startup) {
+                    self.saved.framegen_startup = mode;
+                }
+                ui.separator();
+                ui.label(RichText::new("In-game F1 menu").font(theme::strong(14.0)));
+                let mut palmvi = !self.saved.original_f1_menu;
+                theme::toggle(ui, &mut palmvi, "Use PalmVI appearance", "Reinstall an existing compatible project to pick up a new menu design. Switch appearance on the next launch.");
+                self.saved.original_f1_menu = !palmvi;
             },
         );
+    }
+
+    fn fps_settings_card(&mut self, ui: &mut Ui) {
+        section(ui, "Automatic FPS cutoff", None, "Sets the minimum draw count for the automatic FPS average. Projects can override this in Graphics.", |ui| {
+            draw_cutoff_control(ui, &mut self.saved, None);
+        });
     }
 
     fn launch_card(&mut self, ui: &mut Ui) {
@@ -996,6 +1148,25 @@ impl App {
                 note(ui, "Save picker, checkpoints, project settings, notes, build tracking, and compatibility improvements");
             });
             ui.hyperlink_to("Check out PentatonicPiarucu’s launcher", "https://www.viportlive.com/");
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("dazacode", "https://github.com/dazacode/vilauncher/pull/13");
+                note(ui, "Git submodules and WinGet setup");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("Louisreed", "https://github.com/dazacode/vilauncher/pull/11");
+                note(ui, "Agility SDK checksum handling in VILauncher");
+            });
+            ui.collapsing("Notices and licenses", |ui| {
+                ui.label(include_str!("../NOTICE"));
+                for (label, text) in [
+                    ("GNU General Public License", include_str!("../LICENSE")),
+                    ("Virtual controller client license", include_str!("../docs/vigem-client-license.txt")),
+                    ("Big Shoulders Display font license", include_str!("../fonts/OFL-BigShouldersDisplay.txt")),
+                    ("Josefin Sans font license", include_str!("../fonts/OFL-JosefinSans.txt")),
+                ] {
+                    ui.collapsing(label, |ui| { ui.label(text); });
+                }
+            });
             wrapped(ui, "No game files are included or downloaded: you need your own copy of the game.", theme::faint());
             wrapped(ui, "Display type: Josefin Sans and Big Shoulders Display, under the SIL Open Font License.", theme::faint());
             ui.add_space(10.0);
@@ -1022,6 +1193,49 @@ impl App {
 
     /// The open dialog, if any: add a repo, uninstall, or move the install folder.
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(studio::RemoveRepo { repo, opened_at, installed }) = self.studio.confirm_remove_repo.clone() {
+            let project = self.all_projects().into_iter().find(|p| p.repo == repo);
+            if let Some(p) = project.filter(|p| self.can_remove_repo(p)
+                && installed_for_actions(p, self.state_of(&repo).as_ref()) == installed) {
+                let ((remove, cancel), dismissed) = theme::modal(ctx, "remove-library-entry", opened_at, 440.0, |ui| {
+                    theme::title(ui, "Remove repo?", 34.0, 440.0);
+                    let name = self.display_name(&p);
+                    let message = if installed {
+                        format!("Remove {name} from your library? Its installed files, saved profile, and checkpoints will stay on this PC.")
+                    } else {
+                        format!("Remove {name} from your library? Saved profiles and checkpoints stay available if you add it again.")
+                    };
+                    wrapped(ui, &message, theme::blush());
+                    ui.horizontal(|ui| (
+                        theme::button(ui, Look::DangerSolid, Some(glyph::DELETE), "Remove repo").clicked(),
+                        theme::button(ui, Look::Ghost, None, "Cancel").clicked(),
+                    )).inner
+                });
+                if remove {
+                    if !installed && installed_for_actions(&p, None) {
+                        self.check_repo(ctx, &p, false);
+                    } else {
+                        self.forget_library_entry(&repo);
+                    }
+                }
+                if remove || cancel || dismissed { self.studio.confirm_remove_repo = None; }
+            } else {
+                self.studio.confirm_remove_repo = None;
+            }
+            return;
+        }
+        if let Some((job, opened_at)) = self.expanded_log.clone() {
+            if self.screenshot_projects.is_none() {
+                let screen = ctx.screen_rect();
+                let (_, dismissed) = theme::modal(ctx, "expanded-live-log", opened_at, screen.width() - 100.0, |ui| {
+                    ui.heading("Expanded live log");
+                    self.log_viewer(ui, &job, (screen.height() - 240.0).max(200.0), true);
+                });
+                if dismissed { self.expanded_log = None; }
+                return;
+            }
+            self.expanded_log = None;
+        }
         let now = ctx.input(|i| i.time);
         let (running, import_error) = {
             let job = self.job.lock().unwrap();
@@ -1207,7 +1421,7 @@ impl App {
             let (_, dismissed) = theme::modal(ctx, "uninstall", t0, 440.0, |ui| {
                 theme::caps(ui, "Uninstall", 11.5, theme::bad());
                 theme::title(ui, &name, 40.0, 440.0);
-                wrapped(ui, "This deletes its download, its build and its shader cache. Your saves stay, and you can install it again later.", theme::blush());
+                wrapped(ui, "PalmVI will remove this project’s installed files and managed cache, including shaders and pipelines. Your saves and checkpoints stay.", theme::blush());
                 ui.add_space(20.0);
                 button_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;

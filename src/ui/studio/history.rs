@@ -79,14 +79,7 @@ impl History {
                 }
             });
             ui.label(&self.message);
-            let mut text = content.as_str();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(theme::mono(12.0))
-                        .desired_width(f32::INFINITY),
-                );
-            });
+            ui.push_id(path, |ui| log_text::show(ui, content, ui.available_height().max(80.0), false));
             if close {
                 self.close();
             }

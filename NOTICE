@@ -1,0 +1,65 @@
+PalmVI Launcher — project and third-party notices
+
+PalmVI is an independent community launcher maintained by TheGameOnAddict.
+It grew out of Mandyhub by Zettrox. ellion369 contributed the launcher
+redesign. PortWatch supplies the community project list. Each listed project
+belongs to its own authors. PalmVI has no affiliation with game publishers.
+
+Using PalmVI
+
+Supply your own game files and use projects and content you have permission
+to run. PalmVI distributes the launcher. Installing a repository can download
+submodules and dependencies and run its build scripts under your Windows
+account. Playing a project or ZIP build runs its executable on your PC.
+Review the project and its source before installing or updating it.
+
+Profiles, saves and session logs are stored locally. Exported logs can
+include paths, project names and launch settings. Review them before sharing.
+The launcher contacts services for its catalog, updates and downloads. If
+Discord Rich Presence is enabled, it sends activity to your Discord client.
+
+Source and credits
+
+PalmVI-authored code is available under GPL-3.0-or-later. The LICENSE file
+contains the terms, including the warranty provisions in sections 15 and 16.
+Source for each published version is available under its release tag at
+https://github.com/TheGameOnAddict/PalmVI_Launcher/releases
+Inherited code and third-party assets retain their applicable terms.
+
+Windows setup changes in PalmVI, November 27, 2026:
+
+* dazacode and VILauncher contributors (GPL-3.0-or-later). PalmVI adapted
+  recursive submodule installation and WinGet's already-installed handling
+  to its project jobs and build-tool checks.
+  https://github.com/dazacode/vilauncher/pull/13
+* Louisreed identified and fixed a package-versus-DLL checksum mix-up in
+  VILauncher. That work informed PalmVI's implementation, which reads literal
+  project pins and verifies the archive and x64 DLL separately.
+  https://github.com/dazacode/vilauncher/pull/11
+
+Input and keycap design
+
+Project Neptune VI 1.0.2's published GameInput source informed PalmVI's
+keyboard and mouse compatibility work, including its raw-input response and
+wheel navigation. The keycap vector art and SWF encoding in
+scripts/make-keycap-shapes.py are adapted from Neptune's GPL-3.0-or-later
+tools/gfx_input_icons.py, which credits Leonida's icon design. PalmVI builds
+its shape atlas using Josefin Sans. Retail icon movies are generated locally
+from the player's own archive and are not distributed.
+
+Bundled fonts and Microsoft runtime
+
+The optional virtual Xbox input backend uses vigem-client by Casper
+(CasualX), under the MIT License. Its original notice is included in
+docs/vigem-client-license.txt and in Settings. ViGEmBus is a separate
+Windows driver and is not distributed or installed by PalmVI.
+
+Big Shoulders Display, copyright 2019 The Big Shoulders Project Authors, and
+Josefin Sans, copyright 2010 The Josefin Sans Project Authors (Reserved Font
+Name "Josefin Sans"), are bundled under the SIL Open Font License 1.1.
+Both original notices are available in fonts/ and in PalmVI Settings.
+
+The Direct3D 12 Agility runtime is a Microsoft component obtained separately.
+When PalmVI downloads the NuGet package, it places Microsoft's license beside
+D3D12Core.dll as microsoft-d3d12-license.txt. Third-party projects and their
+optional downloads have their own licenses.

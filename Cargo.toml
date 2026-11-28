@@ -1,9 +1,13 @@
 [package]
 name = "mandyhub"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "PalmVI desktop launcher for VIctory builds, ZIP imports and Rust workspaces."
 license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "PalmVI"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
@@ -18,8 +22,15 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "pe"] }
 tempfile = "3"
+memchr = "2"
+flate2 = "1"
+zopfli = { version = "0.8", default-features = false, features = ["std", "zlib"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(windows)'.dependencies]
+vigem-client = "0.1.4"
+windows-sys = { version = "0.59", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media", "Win32_System_Memory", "Win32_Security", "Win32_System_SystemInformation"] }
+find-msvc-tools = "0.1"
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation"] }
 
 [profile.release]

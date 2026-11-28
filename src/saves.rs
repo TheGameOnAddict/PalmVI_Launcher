@@ -150,9 +150,20 @@ fn copy_save(from: &Path, to: &Path) -> io::Result<()> {
     copy_tree(from, to)
 }
 
+#[cfg(test)]
 pub fn prepare(project: &Path, choice: &LaunchSave) -> io::Result<PathBuf> {
+    prepare_with(project, choice, |_| Ok(()))
+}
+
+pub fn prepare_with(
+    project: &Path,
+    choice: &LaunchSave,
+    setup: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     if *choice == LaunchSave::Continue {
-        return active_data(project);
+        let data = active_data(project)?;
+        setup(&data)?;
+        return Ok(data);
     }
     let id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,6 +179,7 @@ pub fn prepare(project: &Path, choice: &LaunchSave) -> io::Result<PathBuf> {
         if let LaunchSave::Copy(source) = choice {
             copy_save(source, &data.join(SAVE_PATH))?;
         }
+        setup(&data)?;
         fs::write(&marker, &id)?;
         fs::rename(&marker, project.join("active-save"))
     })();

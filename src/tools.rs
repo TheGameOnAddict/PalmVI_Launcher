@@ -158,6 +158,29 @@ pub fn has_winget() -> bool {
     answers(Path::new("winget"))
 }
 
+pub fn winget_already_installed(code: Option<i32>) -> bool {
+    // APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
+    code == Some(0x8A15002B_u32 as i32)
+}
+
+pub fn rustup() -> Option<PathBuf> {
+    find(
+        "rustup",
+        &[
+            env_path("CARGO_HOME").map(|p| p.join("bin/rustup.exe")),
+            env_path("USERPROFILE").map(|p| p.join(".cargo/bin/rustup.exe")),
+        ],
+    )
+}
+
+#[test]
+fn only_wingets_no_update_exit_code_is_accepted() {
+    assert!(winget_already_installed(Some(-1978335189)));
+    assert!(!winget_already_installed(Some(0)));
+    assert!(!winget_already_installed(Some(-1978335215)));
+    assert!(!winget_already_installed(None));
+}
+
 /// The winget installs for what `t` lacks: (what, arguments).
 pub fn install_steps(t: &Tools) -> Vec<(&'static str, Vec<String>)> {
     let common = ["--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"];

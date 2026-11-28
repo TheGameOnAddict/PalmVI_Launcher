@@ -37,10 +37,13 @@ jobs:
       - name: Build Windows executable
         run: cargo build --release --locked
 
+      - name: Check embedded resources and player settings
+        run: python scripts/check-release-inputs.py target/release/PalmVI.exe --dependencies target/release/PalmVI.d
+
       - name: Prepare updater downloads
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item target/release/mandyhub.exe dist/PalmVI.exe
+          Copy-Item target/release/PalmVI.exe dist/PalmVI.exe
           Copy-Item dist/PalmVI.exe dist/Mandyhub.exe
 
       - name: Attest both release filenames

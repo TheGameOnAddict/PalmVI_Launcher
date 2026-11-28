@@ -204,6 +204,11 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn vendor(&self) -> Option<&'static str> {
+        match self.machine.as_ref()?.gpus.get(self.selected)?.vendor {
+            0x10de => Some("NVIDIA"), 0x1002 => Some("AMD"), 0x8086 => Some("Intel"), _ => None,
+        }
+    }
     fn poll(&mut self, ui: &mut Ui) {
         if self.machine.is_none() && self.request.is_none() {
             let (tx, rx) = mpsc::channel();

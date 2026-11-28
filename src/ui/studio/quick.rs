@@ -5,7 +5,6 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(profile_tab_key(repo)), tab));
         if tab == 3 {
             self.show_log = true;
-            self.log_expanded = true;
         }
     }
     pub(in crate::ui) fn quick_cards(&mut self, ui: &mut Ui, p: &Project) {
