@@ -329,6 +329,7 @@ mod tests {
                 example.prompt_style = style;
                 example.prompt_colors = style.palette();
                 example.expanded_prompts = expanded;
+                example.prompt_dimensions = None;
                 let movie = prompt_movie::build(&original, &example).unwrap();
                 assert_eq!(movie.len(), SIZE);
                 assert!(style_outputs.insert(digest(&SHA256, &movie).as_ref().to_vec()));

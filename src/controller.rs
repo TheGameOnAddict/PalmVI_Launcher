@@ -44,7 +44,9 @@ pub struct Layout {
     pub dual_prompts: bool,
     pub prompt_colors: PromptColors,
     pub prompt_style: PromptStyle,
+    #[serde(default)]
     pub expanded_prompts: bool,
+    #[serde(default)] // Older layouts derive their size from expanded_prompts.
     pub prompt_dimensions: Option<[u8; 2]>,
     pub prompt_font: PromptFont,
     pub prompt_bold: bool,
@@ -74,15 +76,15 @@ impl Default for Layout {
             mouse_deadzone: 0.18,
             keyboard_prompts: true,
             dual_prompts: true,
-            prompt_colors: PromptColors::default(),
-            prompt_style: PromptStyle::Classic,
-            expanded_prompts: false,
-            prompt_dimensions: None,
+            prompt_colors: PromptStyle::Boulevard.palette(),
+            prompt_style: PromptStyle::Boulevard,
+            expanded_prompts: true,
+            prompt_dimensions: Some([45, 40]),
             prompt_font: PromptFont::Josefin,
             prompt_bold: true,
-            prompt_italic: false,
-            prompt_text_percent: 100,
-            prompt_depth: false,
+            prompt_italic: true,
+            prompt_text_percent: 95,
+            prompt_depth: true,
             schemes_enabled: true,
             start_scheme: Scheme::Walking,
             driving_bindings: BTreeMap::new(),
@@ -165,7 +167,7 @@ impl PromptStyle {
         match self {
             Self::Classic => PromptColors::default(),
             Self::Marina => PromptColors { walking: [166,248,231], driving: [255,184,208], background: [30,36,52] },
-            Self::Boulevard => PromptColors { walking: [65,29,55], driving: [103,48,35], background: [255,218,186] },
+            Self::Boulevard => PromptColors { walking: [65,29,55], driving: [0,162,130], background: [255,218,186] },
         }
     }
 }

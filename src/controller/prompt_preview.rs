@@ -191,8 +191,8 @@ mod tests {
             match i {
                 0 => changed.prompt_font = PromptFont::Condensed,
                 1 => changed.prompt_bold = false,
-                2 => changed.prompt_italic = true,
-                3 => changed.prompt_depth = true,
+                2 => changed.prompt_italic = !layout.prompt_italic,
+                3 => changed.prompt_depth = !layout.prompt_depth,
                 _ => changed.prompt_text_percent = 60,
             }
             let image = render(&changed, 32);
