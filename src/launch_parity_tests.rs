@@ -34,6 +34,25 @@ fn global_warmup_and_play_share_the_launch_context() {
     check_launch(None);
 }
 
+#[test]
+fn project_cache_folder_replaces_the_launch_switch_for_play_and_warmup() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = Project { name: "Cache fixture".into(), repo: "local/cache-fixture".into(), branch: None,
+        gpu: vec![], fps: None, render: None, verified: false, summary: String::new(), custom: true,
+        local_exe: None, archive_exe: None };
+    let cache = temp.path().join("custom cache");
+    let mut saved = Saved::default();
+    saved.project_launch.insert(project_key(&p.repo), ProjectLaunch {
+        shader_cache: Some(cache.clone()),
+        switches: Some("VICTORY_CACHE_DIR=old-folder".into()),
+        ..Default::default()
+    });
+    let launch = saved.launch(&p.repo, false);
+    let command = game_command(&temp.path().join("fixture.exe"), &p, &launch).unwrap();
+    assert_eq!(launch_folder(&command, "VICTORY_CACHE_DIR"), Some(cache.clone()));
+    assert_eq!(launch_folder(&child_command(&command), "VICTORY_CACHE_DIR"), Some(cache));
+}
+
 /// Execute a locally reviewed upstream script against a recorder instead of a game.
 #[test]
 #[ignore = "set PALMVI_TEST_FPS_SCRIPT to a trusted local Scarlet-FPS or 3070 script"]

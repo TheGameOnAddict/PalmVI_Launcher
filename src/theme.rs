@@ -345,6 +345,7 @@ pub enum Look {
 pub enum Size {
     Small,
     Normal,
+    Hero,
 }
 
 /// Fill, border and text colour of a button.
@@ -375,6 +376,7 @@ pub fn button_ex(ui: &mut Ui, look: Look, size: Size, icon: Option<char>, label:
     let (h, fs, pad, min_w) = match size {
         Size::Small => (28.0, 13.0, 12.0, 0.0),
         Size::Normal => (CONTROL_H, 14.0, 16.0, 0.0),
+        Size::Hero => (50.0, 17.0, 18.0, ui.available_width()),
     };
     let painter = ui.painter().clone();
     let label_g = (!label.is_empty()).then(|| painter.layout_no_wrap(label.to_owned(), strong(fs), Color32::PLACEHOLDER));

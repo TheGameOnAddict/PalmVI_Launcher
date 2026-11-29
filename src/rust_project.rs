@@ -33,20 +33,39 @@ fn binaries(package: &Value) -> impl Iterator<Item = &str> {
         })
 }
 
-pub fn is_victory(workspace: &Path, metadata: &Value, from_catalog: bool) -> bool {
-    let Some(packages) = metadata["packages"].as_array() else {
-        return false;
-    };
-    let has_victory_binary = packages.iter().any(|package| {
-        package["name"] == "victory" && binaries(package).any(|name| name == "victory")
-    });
-    has_victory_binary
-        && (from_catalog || ["apps/victory", "crates/victory", "victory"]
+pub fn victory_binary<'a>(workspace: &Path, metadata: &'a Value, from_catalog: bool) -> Option<&'a str> {
+    let packages = metadata["packages"].as_array()?;
+    if !(from_catalog || ["apps/victory", "crates/victory", "victory"]
             .iter()
             .any(|path| workspace.join(path).join("Cargo.toml").is_file())
             || packages.iter().any(|package| {
                 package["name"] == "victory-hle" || package["name"] == "victory-loader"
-            }))
+            })) { return None; }
+    let package = packages.iter().find(|pkg| pkg["name"] == "victory")?;
+    if let Some(name) = binaries(package).find(|name| *name == "victory") { return Some(name); }
+    // Forks can rename the binary while retaining the VIctory package and its main entry.
+    let main = Path::new(package["manifest_path"].as_str()?).parent()?.join("src/main.rs");
+    package["targets"].as_array()?.iter().find_map(|target| {
+        let is_main_bin = target["kind"].as_array()?.iter().any(|kind| kind == "bin")
+            && Path::new(target["src_path"].as_str()?) == main;
+        is_main_bin.then(|| target["name"].as_str()).flatten()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn selects_a_renamed_victory_main_and_excludes_helper_bins() {
+    let mut metadata = serde_json::json!({"packages":[
+        {"name":"victory-hle"},
+        {"name":"victory","manifest_path":"fixture/apps/victory/Cargo.toml","targets":[
+            {"kind":["bin"],"name":"helper","src_path":"fixture/apps/victory/src/bin/helper.rs"},
+            {"kind":["bin"],"name":"hotscarlett","src_path":"fixture/apps/victory/src/main.rs"}
+        ]}
+    ]});
+    let root = Path::new("fixture");
+    assert_eq!(victory_binary(root, &metadata, false), Some("hotscarlett"));
+    metadata["packages"][1]["targets"].as_array_mut().unwrap().pop();
+    assert_eq!(victory_binary(root, &metadata, false), None);
 }
 
 pub fn select_executable<'a>(metadata: &Value, artifacts: &'a [Value]) -> Option<&'a str> {

@@ -2,7 +2,11 @@ use super::*;
 
 impl App {
     pub(in crate::ui) fn switch_tab(&mut self, ctx: &egui::Context, repo: &str, tab: usize) {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(profile_tab_key(repo)), tab));
+        let id = egui::Id::new(profile_tab_key(repo));
+        ctx.data_mut(|d| {
+            d.insert_temp(id, tab);
+            if matches!(tab, 1|2|6) { d.insert_temp(id.with("settings"), tab); }
+        });
         if tab == 3 {
             self.show_log = true;
         }
@@ -69,7 +73,7 @@ impl App {
                         0=>{
                             let choices_id=id.with("saves");
                             if button.clicked() || ui.ctx().data(|d|d.get_temp::<Vec<(String,String,crate::saves::LaunchSave)>>(choices_id)).is_none(){
-                                let choices=SavePicker::new(p.clone()).choices();ui.ctx().data_mut(|d|d.insert_temp(choices_id,choices));
+                                let choices=self.project_save_picker(p.clone()).choices();ui.ctx().data_mut(|d|d.insert_temp(choices_id,choices));
                             }
                             let options=ui.ctx().data(|d|d.get_temp::<Vec<(String,String,crate::saves::LaunchSave)>>(choices_id)).unwrap_or_default();
                             let mut last=String::new();

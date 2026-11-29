@@ -40,6 +40,12 @@ jobs:
       - name: Check embedded resources and player settings
         run: python scripts/check-release-inputs.py target/release/PalmVI.exe --dependencies target/release/PalmVI.d
 
+      - name: Verify first-time input setup from the standalone executable
+        run: |
+          $test = Start-Process -FilePath target/release/PalmVI.exe -ArgumentList '--verify-input-setup' -PassThru -NoNewWindow
+          $test.WaitForExit()
+          exit $test.ExitCode
+
       - name: Prepare updater downloads
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null

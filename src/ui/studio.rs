@@ -73,6 +73,7 @@ fn view_name(view: View) -> &'static str {
         View::Projects => "Project profile",
         View::Settings => "Global settings",
         View::Library => "Library",
+        View::Saves => "Saves",
         View::Presets => "Presets",
         View::Discover => "Discover",
         View::Activity => "Activity",
@@ -138,53 +139,31 @@ impl App {
                     theme::deep(),
                 ));
                 ui.horizontal_centered(|ui| {
-                    let group = match self.view {
-                        View::Projects => "Project profile",
-                        View::Settings => "Global settings",
-                        _ => "Workspace",
-                    };
-                    theme::icon(
-                        ui,
-                        if self.view == View::Settings {
-                            glyph::SETTINGS
+                    for (view, icon) in [
+                        (View::Library, '\u{E8F1}'),
+                        (View::Saves, '\u{E74E}'),
+                        (View::Discover, '\u{E707}'),
+                        (View::Activity, '\u{E9EC}'),
+                    ] {
+                        let active =
+                            self.view == view || (view == View::Library && self.view == View::Projects)
+                                || (view == View::Activity && self.view == View::Presets);
+                        let count = if view == View::Library {
+                            Some(self.library_projects().len())
+                        } else if view == View::Activity {
+                            Some(
+                                self.project_jobs
+                                    .0
+                                    .values()
+                                    .filter(|j| j.lock().unwrap().running)
+                                    .count(),
+                            )
                         } else {
-                            '\u{E8F1}'
-                        },
-                        14.0,
-                        theme::muted(),
-                    );
-                    ui.label(RichText::new(group).size(13.0).color(theme::muted()));
-                    if self.view != View::Projects {
-                        ui.label("/");
-                        ui.label(
-                            RichText::new(if self.view == View::Settings {
-                                [
-                                    "Files & storage",
-                                    "Graphics",
-                                    "Launch defaults",
-                                    "Appearance & sharing",
-                                    "Updates & credits",
-                                    "Controls",
-                                ][self.studio.settings_tab.min(5)]
-                            } else {
-                                view_name(self.view)
-                            })
-                            .font(theme::strong(13.0)),
-                        );
-                    }
-                    if self.view == View::Projects {
-                        if let Some(project) = self.selected_project() {
-                            ui.label(" / ");
-                            let max_name = (ui.available_width() - 406.0).max(28.0);
-                            let name = self.display_name(&project);
-                            let galley = theme::one_line(
-                                ui,
-                                &name,
-                                theme::strong(13.0),
-                                theme::white(),
-                                max_name,
-                            );
-                            ui.label(galley).on_hover_text(name);
+                            None
+                        };
+                        let label = view_name(view);
+                        if widgets::nav_item(ui, label, icon, active, count).clicked() {
+                            self.view = view;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -221,6 +200,7 @@ impl App {
                         match self.view {
                             View::Projects => self.page(ui, ctx, self.selected_project()),
                             View::Library | View::Discover => self.catalog(ui, ctx),
+                            View::Saves => self.save_manager_page(ui, ctx),
                             View::Settings => self.settings_page(ui, ctx),
                             View::Activity | View::Presets => {
                                 let index = usize::from(self.view == View::Presets);
@@ -247,6 +227,41 @@ impl App {
                 .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| self.hardware.show(ui));
         }
+    }
+
+    fn save_manager_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::title(ui, "Save manager", 34.0, ui.available_width());
+        let projects = self.library_projects();
+        let projects = if projects.is_empty() { self.all_projects() } else { projects };
+        let mut current = self.save_manager.as_ref().and_then(|picker| projects.iter().find(|p| p.repo == picker.project.repo)).cloned()
+            .or_else(|| self.selected_project()).or_else(|| projects.first().cloned());
+        let Some(_) = current else { note(ui, "Import a project to manage its saves."); return; };
+        let private = self.screenshot_projects.is_some();
+        let mut rescan = false;
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("save-manager-build").width(220.0)
+                .selected_text(current.as_ref().map(|p| self.display_name(p)).unwrap_or_default()).show_ui(ui, |ui| {
+                    for project in &projects {
+                        if ui.selectable_label(current.as_ref().is_some_and(|p| p.repo == project.repo), self.display_name(project)).clicked() {
+                            current = Some(project.clone());
+                        }
+                    }
+                });
+            rescan = ui.button("Scan for saves").clicked();
+        });
+        let Some(project) = current else { return; };
+        if rescan || self.save_manager.as_ref().is_none_or(|picker| picker.project.repo != project.repo) {
+            let mut picker = self.project_save_picker(project.clone());
+            picker.manage();
+            self.save_manager = Some(picker);
+        }
+        let name = private.then(|| self.display_name(&project));
+        ui.add_space(12.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            theme::card(ui, 16.0, |ui| {
+                if let Some(picker) = &mut self.save_manager { picker.contents(ui, ctx, false, name.as_deref()); }
+            });
+        });
     }
 
     pub(super) fn display_name(&self, p: &Project) -> String {
@@ -312,33 +327,6 @@ impl App {
             self.open_add_repo();
         }
         ui.add_space(7.0);
-        theme::caps(ui, "Workspace", 10.0, theme::muted());
-        for (view, icon) in [
-            (View::Library, '\u{E8F1}'),
-            (View::Discover, '\u{E707}'),
-            (View::Activity, '\u{E9EC}'),
-        ] {
-            let active =
-                self.view == view || (view == View::Library && self.view == View::Projects)
-                    || (view == View::Activity && self.view == View::Presets);
-            let count = if view == View::Library {
-                Some(self.library_projects().len())
-            } else if view == View::Activity {
-                Some(
-                    self.project_jobs
-                        .0
-                        .values()
-                        .filter(|j| j.lock().unwrap().running)
-                        .count(),
-                )
-            } else {
-                None
-            };
-            let label = if view == View::Activity { "Activity / Presets" } else { view_name(view) };
-            if widgets::nav_item(ui, label, icon, active, count).clicked() {
-                self.view = view;
-            }
-        }
         let projects = self.all_projects();
         let mut recent: Vec<_> = projects
             .iter()
@@ -422,7 +410,7 @@ impl App {
                 }
                 ui.add_space(7.0);
                 theme::caps(ui, "Recently played", 10.0, theme::muted());
-                for (time, p) in recent.iter().take(8) {
+                for (time, p) in &recent {
                     let played = crate::build_activity::local_time(*time);
                     self.rail_project(ui, p, played.as_deref(), false);
                 }

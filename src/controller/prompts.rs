@@ -264,20 +264,66 @@ pub(crate) fn configure(
 }
 
 #[cfg(windows)]
+fn apply_player_switches(cmd: &mut Command, switches: &[(&str, &str)]) {
+    cmd.envs(switches.iter().copied());
+    if cmd.get_args().next().is_none_or(|arg| arg != "play") {
+        return;
+    }
+    let args: Vec<_> = cmd.get_args().map(ToOwned::to_owned).collect();
+    let separator = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let mut launch = crate::child_command(cmd);
+    launch.stdin(std::process::Stdio::null()).args(&args[..separator]);
+    for (key, value) in switches {
+        launch.arg("--set").arg(format!("{key}={value}"));
+    }
+    launch.args(&args[separator..]);
+    *cmd = launch;
+}
+
+#[cfg(windows)]
 pub(crate) fn for_session(
     cmd: &mut Command,
     game: &Path,
     layout: &Layout,
-    native_neptune: bool,
+    output: Option<&super::virtual_pad::Output>,
     job: &crate::JobHandle,
 ) -> Option<TempDir> {
-    if !layout.uses_mapper() || !layout.keyboard_prompts {
+    // Some players independently replace the icon movie and enable native mouse
+    // bindings through saved F1 settings. Use stock pad art as the base for either
+    // Controller or PalmVI's mapped keyboard artwork, and keep one input owner.
+    let managed = layout.mode == super::Mode::Runner || (layout.uses_mapper() && output.is_some());
+    let stock_switch = managed && super::runtime_input::supports_stock_prompt_switch(Path::new(cmd.get_program()));
+    if stock_switch {
+        apply_player_switches(cmd, &[
+            ("VICTORY_PROMPTS", "gamepad"),
+            ("VICTORY_MNK", "0"),
+            ("VICTORY_NATIVE_MOUSE", "0"),
+            ("VICTORY_MOUSE_CAPTURE", "0"),
+        ]);
+    }
+    if !layout.uses_mapper() || !layout.keyboard_prompts || output.is_some_and(|o| o.camera_only()) {
+        if stock_switch && layout.mode == super::Mode::Runner {
+            job.lock().unwrap().log.report("Controller prompts: using the player's gamepad icons.");
+        }
+        return None;
+    }
+    if matches!(output, Some(super::virtual_pad::Output::Camera(_))) && !matches!(capabilities(Path::new(cmd.get_program())), Ok((true, _)) | Ok((_, true))) {
+        job.lock().unwrap().log.report("Keyboard prompts unavailable: this player needs an in-place icon reader to use custom keycaps with the direct camera.");
         return None;
     }
     let effective =
         crate::launch_folder(cmd, "VICTORY_GAME_DIR").unwrap_or_else(|| game.to_owned());
-    match configure(cmd, &effective, layout, native_neptune) {
+    match configure(cmd, &effective, layout, output.is_none()) {
         Ok((dir, backend)) => {
+            if stock_switch {
+                let stream = cmd.get_envs().find(|(key, _)| *key == "VICTORY_REPLACE_STREAMS")
+                    .and_then(|(_, value)| value.and_then(|value| value.to_str()))
+                    .filter(|value| value.contains(dir.path().to_string_lossy().as_ref()))
+                    .map(str::to_owned);
+                if let Some(stream) = stream {
+                    apply_player_switches(cmd, &[("VICTORY_REPLACE_STREAMS", &stream)]);
+                }
+            }
             job.lock()
                 .unwrap()
                 .log
@@ -297,6 +343,20 @@ pub(crate) fn for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn controller_icons_override_player_preset_before_forwarded_game_args() {
+        let player = tempfile::NamedTempFile::new().unwrap();
+        fs::write(player.path(), b"VICTORY_PROMPTS").unwrap();
+        let mut cmd = Command::new(player.path());
+        cmd.args(["play", "game.exe", "--set", "VICTORY_PROMPTS=keys", "--", "--game-arg"]);
+        cmd.env("VICTORY_PROMPTS", "keys").env("VICTORY_MNK", "1");
+        let job = crate::JobHandle::default();
+        assert!(for_session(&mut cmd, Path::new("."), &Layout::default(), None, &job).is_none());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(&args[4..], &["--set", "VICTORY_PROMPTS=gamepad", "--set", "VICTORY_MNK=0", "--set", "VICTORY_NATIVE_MOUSE=0", "--set", "VICTORY_MOUSE_CAPTURE=0", "--", "--game-arg"]);
+        assert!(cmd.get_envs().any(|(key, value)| key == "VICTORY_PROMPTS" && value.is_some_and(|v| v == "gamepad")));
+    }
     #[test]
     fn scheme_aware_reader_wins_over_a_static_stream_marker_in_an_earlier_block() {
         let player = tempfile::NamedTempFile::new().unwrap();
@@ -317,6 +377,26 @@ mod tests {
             ..Default::default()
         };
         let baseline = prompt_movie::build(&original, &layout).unwrap();
+        #[cfg(windows)]
+        {
+            let player = tempfile::NamedTempFile::new().unwrap();
+            fs::write(player.path(), b"VICTORY_PROMPTS VICTORY_REPLACE_STREAMS").unwrap();
+            let mut cmd = Command::new(player.path());
+            cmd.arg("play").arg(game.join(crate::EXE_NAME));
+            let channel = super::super::pad_channel::Channel::create().unwrap();
+            let pad = super::super::virtual_pad::Output::Runtime(channel, None);
+            let mut mapped = layout.clone();
+            mapped.virtual_bindings.insert("A".into(), b'J');
+            let job = crate::JobHandle::default();
+            let folder = for_session(&mut cmd, &game, &mapped, Some(&pad), &job).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert!(args.iter().any(|a| a == "VICTORY_PROMPTS=gamepad"));
+            assert!(args.iter().any(|a| a == "VICTORY_MNK=0"));
+            assert!(args.iter().any(|a| a.starts_with("VICTORY_REPLACE_STREAMS=") && a.ends_with("input_icons.gfx")));
+            let icons = fs::read(folder.path().join("input_icons.gfx")).unwrap();
+            assert_eq!(icons, prompt_movie::build(&original, &mapped).unwrap());
+            assert_ne!(icons, baseline);
+        }
         let proofs = std::env::var_os("PALMVI_PROMPT_STYLE_PROOFS").map(std::path::PathBuf::from);
         if let Some(folder) = &proofs {
             fs::create_dir_all(folder).unwrap();

@@ -110,7 +110,12 @@ pub(super) fn nav_item(
     active: bool,
     count: Option<usize>,
 ) -> Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let count = count.filter(|n| *n > 0);
+    let label_width = ui.painter().layout_no_wrap(label.into(), theme::strong(14.0), theme::white()).size().x;
+    let badge_width = count.map_or(0.0, |n| {
+        ui.painter().layout_no_wrap(n.to_string(), theme::regular(11.0), theme::muted()).size().x + 15.0
+    });
+    let (r, resp) = ui.allocate_exact_size(vec2(35.0 + label_width + badge_width, 34.0), Sense::click());
     let p = ui.painter();
     if active || resp.hovered() {
         p.rect_filled(
@@ -124,9 +129,9 @@ pub(super) fn nav_item(
         );
     }
     if active {
-        p.vline(
-            r.left() + 1.0,
-            r.top() + 4.0..=r.bottom() - 4.0,
+        p.hline(
+            r.left() + 10.0..=r.right() - 10.0,
+            r.bottom() - 1.0,
             Stroke::new(2.0_f32, theme::pink()),
         );
     }
@@ -135,7 +140,7 @@ pub(super) fn nav_item(
     } else {
         theme::muted()
     };
-    let at = pos2(r.left() + 20.0, r.center().y);
+    let at = pos2(r.left() + 13.0, r.center().y);
     if label == "Activity" {
         pulse(p, at, c);
     } else if label == "Discover" {
@@ -148,14 +153,14 @@ pub(super) fn nav_item(
         p.text(at, Align2::CENTER_CENTER, icon, theme::glyphs(16.0), c);
     }
     p.text(
-        pos2(r.left() + 40.0, r.center().y),
+        pos2(r.left() + 26.0, r.center().y),
         Align2::LEFT_CENTER,
         label,
         theme::strong(14.0),
         c,
     );
-    if let Some(n) = count.filter(|n| *n > 0) {
-        let badge = Rect::from_center_size(pos2(r.right() - 19.0, r.center().y), vec2(27.0, 21.0));
+    if let Some(n) = count {
+        let badge = Rect::from_center_size(pos2(r.right() - 6.0 - badge_width * 0.5, r.center().y), vec2(badge_width - 3.0, 19.0));
         p.rect_filled(badge, 4.0, theme::deep());
         p.text(
             badge.center(),
@@ -165,6 +170,7 @@ pub(super) fn nav_item(
             theme::muted(),
         );
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), active, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 pub(in crate::ui) fn tabs(

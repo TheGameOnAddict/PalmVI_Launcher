@@ -1,15 +1,15 @@
 use super::Snapshot;
 use serde_json::Value;
 
-// Paths and the nine numeric differences measured between the two input presets.
+// Paths and typed values measured in local Mouse & keyboard settings.
 // The surrounding settings document and its headers always come from the player.
 const ROOT: &str = "$0x8c1c3948";
 const FIELDS: [(&str, &str, &str, u32, u32); 9] = [
     ("$0x25584db6", "$0x8f12d59c", "$0xed198e18", 10, 0),
     ("$0x25584db6", "$0x8f12d59c", "$0x1b2bda37", 10, 0),
     ("$0x25584db6", "$0x8f12d59c", "$0x4aec077e", 0, 10),
-    ("$0x23683a0d", "$0xfb387d8b", "$0xa28adf98", 0, 1),
-    ("$0x23683a0d", "$0x8f12d59c", "$0xdd86be4c", 7, 14),
+    ("$0x23683a0d", "$0xfb387d8b", "$0xa28adf98", 0, 0),
+    ("$0x23683a0d", "$0x8f12d59c", "$0xdd86be4c", 7, 7),
     ("$0x23683a0d", "$0x8f12d59c", "$0x0db758b2", 7, 14),
     ("$0x23683a0d", "$0x8f12d59c", "$0x55c189fe", 7, 14),
     ("$0x23683a0d", "$0xe8c91000", "$0x9df3c1a2", 4, 0),
@@ -17,16 +17,52 @@ const FIELDS: [(&str, &str, &str, u32, u32); 9] = [
 ];
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Number(u32),
+    Toggle(bool),
+}
+
+impl From<Scalar> for Value {
+    fn from(value: Scalar) -> Self {
+        match value {
+            Scalar::Number(number) => Self::from(number),
+            Scalar::Toggle(toggle) => Self::from(toggle),
+        }
+    }
+}
+
+use Scalar::{Number, Toggle};
+
+const ADDITIONAL: [(&str, &str, &str, Scalar, Scalar); 12] = [
+    ("$0x17d82a47", "$0x944fa9d9", "$0xd0698164", Toggle(false), Toggle(true)),
+    ("$0x23683a0d", "$0xa5341017", "$0x18a3fb95", Number(1), Number(2)),
+    ("$0x23683a0d", "$0xa5341017", "$0x449bfb43", Toggle(true), Toggle(false)),
+    ("$0x23683a0d", "$0xa5341017", "$0x703f8c47", Toggle(true), Toggle(false)),
+    ("$0x23683a0d", "$0xa5341017", "$0xf1e7bcb2", Number(4), Number(0)),
+    ("$0x23683a0d", "$0xcb20b040", "$0x06af81a1", Toggle(false), Toggle(true)),
+    ("$0x25584db6", "$0x8f12d59c", "$0x490691e6", Number(10), Number(8)),
+    ("$0x25584db6", "$0xcb20b040", "$0x2e4a3f2c", Number(5), Number(3)),
+    ("$0x25584db6", "$0xcb20b040", "$0x40db3318", Number(5), Number(3)),
+    ("$0x25584db6", "$0xcb20b040", "$0xcb0db478", Number(3), Number(0)),
+    ("$0x25584db6", "$0xcb20b040", "$0xe093af66", Toggle(true), Toggle(false)),
+    ("$0x25584db6", "$0xcb20b040", "$0xe638e9dd", Number(5), Number(1)),
+];
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tuning {
     // Field order is part of this versioned local preset format.
     tuning_v1: [u32; 9],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    additional_v2: Option<[Scalar; ADDITIONAL.len()]>,
 }
 
 impl Tuning {
     pub(super) fn mouse_default() -> Self {
         Self {
             tuning_v1: FIELDS.map(|(_, _, _, _, value)| value),
+            additional_v2: Some(ADDITIONAL.map(|(_, _, _, _, value)| value)),
         }
     }
 
@@ -43,7 +79,11 @@ impl Tuning {
             )
             .ok()?;
         }
-        let tuning = Self { tuning_v1: values };
+        let additional = ADDITIONAL.iter().map(|(group, section, key, _, _)| {
+            let field = doc.get(ROOT)?.get(*group)?.get(*section)?.get(*key)?;
+            serde_json::from_value(field.clone()).ok()
+        }).collect::<Option<Vec<_>>>().and_then(|values| values.try_into().ok());
+        let tuning = Self { tuning_v1: values, additional_v2: additional };
         tuning.apply(source, false)?;
         Some(tuning)
     }
@@ -120,7 +160,7 @@ fn member<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     found
 }
 
-// Keep every byte outside the chosen numeric literals, including the game's
+// Keep every byte outside the chosen scalar literals, including the game's
 // formatting. Reject missing, ambiguous or differently typed fields as a unit.
 impl Tuning {
     pub(super) fn apply(&self, source: &Snapshot, preserve_edits: bool) -> Option<Snapshot> {
@@ -133,25 +173,37 @@ impl Tuning {
         }
         let mut expected: Value = serde_json::from_str(original).ok()?;
         let mut edits = Vec::new();
-        for ((group, section, key, default, _), desired) in FIELDS.into_iter().zip(self.tuning_v1) {
+        let legacy = FIELDS.into_iter().zip(self.tuning_v1)
+            .map(|((g, s, k, default, _), desired)| (g, s, k, Number(default), Number(desired)));
+        let additional = self.additional_v2.into_iter().flat_map(|values| {
+            ADDITIONAL.into_iter().zip(values)
+                .map(|((g, s, k, default, _), desired)| (g, s, k, default, desired))
+        });
+        for (group, section, key, default, desired) in legacy.chain(additional) {
             let field = expected
                 .get_mut(ROOT)?
                 .get_mut(group)?
                 .get_mut(section)?
                 .get_mut(key)?;
-            let old = field.as_u64()?;
+            let default = Value::from(default);
+            let desired = Value::from(desired);
+            if field.is_boolean() != default.is_boolean()
+                || (!field.is_boolean() && field.as_u64().is_none())
+                || desired.is_boolean() != default.is_boolean() {
+                return None;
+            }
             let literal = [ROOT, group, section, key]
                 .into_iter()
                 .try_fold(original, member)?;
-            if literal != old.to_string() {
+            if literal != field.to_string() {
                 return None;
             }
-            if old == u64::from(desired) || (preserve_edits && old != u64::from(default)) {
+            if *field == desired || (preserve_edits && *field != default) {
                 continue;
             }
             let start = literal.as_ptr() as usize - original.as_ptr() as usize;
             edits.push((start..start + literal.len(), desired.to_string()));
-            *field = Value::from(desired);
+            *field = desired;
         }
         edits.sort_by_key(|(range, _)| range.start);
         let mut text = original.to_owned();

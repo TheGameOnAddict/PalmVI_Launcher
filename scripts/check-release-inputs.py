@@ -12,7 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Review new embedded resources here. Cargo includes include_bytes! inputs in
 # the binary's .d file, including inputs outside the usual assets directory.
 ASSETS = set("""
-LICENSE NOTICE docs/vigem-client-license.txt
+LICENSE NOTICE
+tools/camera-action/camera_action.cpp tools/seat-probe/seat_probe.cpp
+tools/camera-action/camera_channel.hpp tools/camera-action/look_actions.hpp tools/camera-action/direct_view.cpp
+tools/camera-action/world_rotation.hpp
 fonts/BigShouldersDisplay-ExtraBold.ttf fonts/JosefinSans-Bold.ttf
 fonts/JosefinSans-SemiBold.ttf fonts/OFL-BigShouldersDisplay.txt fonts/OFL-JosefinSans.txt
 data/agility.c data/palmvi.rc data/palmvi.ico data/hardware-comparison.json

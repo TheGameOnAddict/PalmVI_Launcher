@@ -3,6 +3,9 @@ use crate::pause_preferences::{self as prefs, Slot};
 use crate::slug;
 use std::path::Path;
 
+#[cfg(windows)]
+mod hud_samples;
+
 impl App {
     pub(super) fn global_controls(&mut self, ui: &mut Ui) {
         let layout = &mut self.saved.controller;
@@ -56,6 +59,11 @@ impl App {
         });
         let editable = idle && profile.controller.is_some();
         if installed && !project.runs_standalone() {
+            #[cfg(windows)]
+            {
+                ui.add_space(8.);
+                self.input_diagnostics_card(ui, &project.repo, idle, view.mode);
+            }
             ui.add_space(8.);
             let data = workspace().join("data").join(slug(&project.repo));
             settings_card(ui, view.mode.pause_slot(), Some(&data), idle);
@@ -80,6 +88,99 @@ impl App {
                 ui.add_enabled_ui(editable, |ui| map::panel(ui, layout, page))
             });
         });
+    }
+
+    #[cfg(windows)]
+    fn input_diagnostics_card(
+        &mut self,
+        ui: &mut Ui,
+        repo: &str,
+        idle: bool,
+        mode: crate::controller::Mode,
+    ) {
+        let pending = self.input_test_options(repo);
+        let active = self.input_test_active(repo);
+        let recording = active.0 || active.1;
+        let default_seat = pending.seat_override.unwrap_or(pending.seat || mode == crate::controller::Mode::Universal);
+        let mut seats = default_seat;
+        let key = project_key(repo);
+        let mut capture_hud = pending.capture_hud;
+        let mut marker = None;
+        theme::card(ui, 12., |ui| {
+            let heading = if recording {
+                "Input diagnostics · Recording"
+            } else if seats {
+                "Input diagnostics · Enabled"
+            } else {
+                "Input diagnostics"
+            };
+            egui::CollapsingHeader::new(egui::RichText::new(heading).font(theme::strong(15.)))
+                .id_salt(("input-diagnostics", repo))
+                .show(ui, |ui| {
+                    if let Some(folder) = self.input_test_sample_dir(repo) {
+                        hud_samples::viewer(ui, repo, &folder);
+                        ui.add_space(6.);
+                    }
+                    if !recording {
+                        ui.add_enabled_ui(idle, |ui| {
+                            ui.add_space(8.);
+                            theme::toggle(ui, &mut seats, "Detect vehicle and seat",
+                                "Read the player’s seat from a compatible plugin. On supported source builds, record platform events alongside your manual observations.");
+                            if seats {
+                                theme::toggle(ui, &mut capture_hud, "Save HUD reference images",
+                                    "For the next play only, save the lower corners of the game window when you mark an observation.");
+                            }
+                        });
+                    }
+                    if active.0 {
+                        ui.add_space(6.);
+                        note(ui, "Click inside the focused game to capture the mouse. Esc releases it. Live logs show direct camera movement.");
+                        note(ui, "Unplug other controllers and turn off other mouse-to-stick mappings. Start at the same landmark for each swipe. Move the mouse the same distance slowly, then quickly, and compare where the camera stops.");
+                        if active.0 {
+                            ui.horizontal_wrapped(|ui| {
+                                for label in ["Camera moved", "No camera movement"] {
+                                    if theme::small(ui, Look::Secondary, None, label, true).clicked() {
+                                        marker = Some(label);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if active.1 || seats {
+                        ui.add_space(6.);
+                        if let Some(status) = self.vehicle_test_status(repo).filter(|_| active.1) {
+                            ui.label(format!("Vehicle signal · {status}"));
+                        }
+                        note(ui, "With the game focused, press Ctrl + Alt and a number key from the top row. Use 1 on foot, 2 for driver, 3 for passenger and 4 for a failed entry. Stay in that state briefly.");
+                        if active.1 {
+                            note(ui, "Manual marks are logged separately so you can compare them with the detected state.");
+                            ui.horizontal_wrapped(|ui| {
+                                for label in ["On foot", "Driver", "Passenger", "Failed entry"] {
+                                    if theme::small(ui, Look::Secondary, None, label, true).clicked() {
+                                        marker = Some(label);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if recording {
+                        note(ui, "Your marks appear in Live logs with the session timing.");
+                    }
+                });
+        });
+        let options = crate::input_tests::Options {
+            seat: if seats != default_seat { seats } else { pending.seat },
+            seat_override: if seats != default_seat {
+                (seats != (mode == crate::controller::Mode::Universal)).then_some(seats)
+            } else { pending.seat_override },
+            capture_hud: seats && capture_hud, ..Default::default()
+        };
+        if !recording && options != pending {
+            self.saved.project_launch.entry(key).or_default().input_options = options;
+        }
+        if let Some(label) = marker {
+            self.mark_input_test(repo, label);
+        }
     }
 }
 
@@ -112,7 +213,7 @@ fn settings_card(ui: &mut Ui, slot: Slot, project: Option<&Path>, idle: bool) {
         } else {
             note(
                 ui,
-                "Projects inherit this tuning until you save their own settings. Set a new default from a project’s Controls tab.",
+                "Projects inherit this tuning until you save their own settings. Set a new default under Project settings → Controls.",
             );
         }
         if slot == Slot::MouseKeyboard && !global && !personal {

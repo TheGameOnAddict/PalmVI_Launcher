@@ -22,6 +22,8 @@ mod pause_preferences;
 mod save_zip;
 mod build_activity;
 mod activity_log;
+#[cfg(windows)]
+mod input_tests;
 mod updater;
 mod script_preset;
 #[cfg(all(test, windows))]
@@ -77,6 +79,8 @@ mod agility;
 mod storage;
 mod window_metrics;
 mod controller;
+mod offline_host;
+mod shader_history;
 mod f1_menu;
 mod source_edit;
 
@@ -211,11 +215,14 @@ struct NvidiaPreset { graphics: GraphicsSettings, baseline: bool }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ProjectLaunch {
+    #[cfg(windows)]
+    input_options: input_tests::Options,
     framegen_startup: Option<nvidia_rt::FramegenStartup>,
     controller: Option<controller::Layout>,
     draw_cutoff: Option<u32>,
     args: Option<String>,
     switches: Option<String>,
+    shader_cache: Option<PathBuf>,
     script_options: Option<script_preset::Options>,
     selected_preset: Option<String>,
     preset_choice_confirmed: bool,
@@ -328,6 +335,7 @@ impl Saved {
             original_f1_menu: self.original_f1_menu,
             framegen_startup: settings.and_then(|s| s.framegen_startup).unwrap_or(self.framegen_startup),
             game_dir: std::path::absolute(&self.game_dir).unwrap_or_else(|_| PathBuf::from(&self.game_dir)),
+            shader_cache: settings.and_then(|s| s.shader_cache.clone()),
             series_s: graphics.series_s,
             scale: graphics.render_scale,
             output: graphics.output,
@@ -492,6 +500,8 @@ fn project_launch_overrides_are_independent_and_can_be_empty() {
 /// Shared state of the background job (download, build, play).
 #[derive(Default)]
 struct Job {
+    #[cfg(windows)]
+    input_trial: input_tests::Session,
     presence: Option<discord::Presence>,
     play_stats: Option<play_stats::History>,
     draw_cutoff: u32,
@@ -501,6 +511,7 @@ struct Job {
     repo: Option<String>,
     stage: String,
     warm_status: Option<String>,
+    last_warm: Option<shader_history::Pass>,
     log: activity_log::ActivityLog,
     imported_project: Option<Project>,
     removed_archive: Option<String>,
@@ -572,6 +583,7 @@ struct Launch {
     original_f1_menu: bool,
     controller: controller::Layout,
     game_dir: PathBuf,
+    shader_cache: Option<PathBuf>,
     series_s: bool,
     scale: f32,
     output: OutputResolution,
@@ -651,6 +663,7 @@ struct App {
     /// The project an uninstall is being confirmed for.
     confirm_uninstall: Option<String>,
     save_picker: Option<ui::SavePicker>,
+    save_manager: Option<ui::SavePicker>,
     play_preset_picker: Option<ui::PlayPresetPicker>,
     native_setup: Option<ui::NativeSetup>,
     /// A new install folder waiting for "move the projects there?" (from, to).
@@ -695,6 +708,7 @@ enum View {
     Projects,
     Settings,
     Library,
+    Saves,
     Discover,
     Activity,
     System,
@@ -715,6 +729,9 @@ const AUTO_CHECK_SECS: f64 = 15.0 * 60.0;
 /// A project's install on this PC and the newest version online.
 #[derive(Clone, Default)]
 struct RepoState {
+    // Most recent shader pass, and whether it belongs to a previous build.
+    last_warm: Option<(shader_history::Pass, bool)>,
+    shader_cache_seen: bool,
     checking: Option<Arc<()>>,
     feedback: Option<ProjectCheckFeedback>,
     /// Built and ready to play.
@@ -854,7 +871,7 @@ fn built_exe(repo: &str) -> PathBuf {
     let target = target_dir(repo);
     if let Ok(record) = std::fs::read_to_string(target.join("victory-binary.txt")) {
         let relative = Path::new(&record);
-        if relative.file_name().is_some_and(|n| n == "victory.exe")
+        if relative.extension().is_some_and(|n| n.eq_ignore_ascii_case("exe"))
             && relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return target.join(relative);
         }
@@ -982,22 +999,35 @@ fn remote_head(p: &Project) -> Option<String> {
 }
 
 fn repo_state(p: &Project) -> RepoState {
-    if let Some(exe) = p.archive_program() {
-        return RepoState {
+    let mut state = if let Some(exe) = p.archive_program() {
+        RepoState {
             installed: exe.is_file(),
             activity: build_activity::BuildActivity::read(&target_dir(&p.repo)),
             ..RepoState::default()
-        };
-    }
-    if let Some(exe) = &p.local_exe {
-        return RepoState { installed: Path::new(exe).is_file(), built: Some("local".into()), ..RepoState::default() };
-    }
-    RepoState {
-        installed: project_installed(&p.repo),
-        built: std::fs::read_to_string(built_file(&p.repo)).ok().map(|s| s.trim().to_string()),
-        remote: remote_head(p),
-        activity: build_activity::BuildActivity::read(&target_dir(&p.repo)),
-        ..RepoState::default()
+        }
+    } else if let Some(exe) = &p.local_exe {
+        RepoState { installed: Path::new(exe).is_file(), built: Some("local".into()), ..RepoState::default() }
+    } else {
+        RepoState {
+            installed: project_installed(&p.repo),
+            built: std::fs::read_to_string(built_file(&p.repo)).ok().map(|s| s.trim().to_string()),
+            remote: remote_head(p),
+            activity: build_activity::BuildActivity::read(&target_dir(&p.repo)),
+            ..RepoState::default()
+        }
+    };
+    if state.installed { state.refresh_warm_history(p); }
+    state
+}
+
+impl RepoState {
+    fn refresh_warm_history(&mut self, p: &Project) {
+        let root = workspace();
+        let key = slug(&p.repo);
+        self.last_warm = project_exe(p).ok().and_then(|exe| {
+            shader_history::Pass::read(&root, &key, &exe, installed_revision(&p.repo))
+        });
+        self.shader_cache_seen = shader_history::cache_present(&root, &key);
     }
 }
 
@@ -1054,6 +1084,14 @@ fn search_drives() -> Result<String, String> {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--verify-input-setup") {
+        let existing_host = std::env::args_os().nth(2).map(PathBuf::from);
+        if let Err(error) = controller::offline_runtime::verify_setup(existing_host.as_deref()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PalmVI")
@@ -1381,6 +1419,7 @@ impl App {
             tools: None,
             confirm_uninstall: None,
             save_picker: None,
+            save_manager: None,
             play_preset_picker: None,
             native_setup: None,
             pending_move: None,
@@ -1518,6 +1557,16 @@ impl App {
         if matches!(kind, Kind::Play(_)) {
             let mut play_job = job.lock().unwrap();
             play_job.presence = Some(self.presence.clone());
+            #[cfg(windows)]
+            {
+                if let Some(profile) = self.saved.project_launch.get_mut(&project_key(&p.repo)) {
+                    play_job.input_trial.options = profile.input_options.for_play();
+                    play_job.input_trial.options.camera = false;
+                    play_job.input_trial.options.camera_actions = false;
+                    play_job.input_trial.options.direct_view = false;
+                    play_job.input_trial.options.mouse_only_startup = false;
+                }
+            }
             play_job.play_stats = Some(self.saved.play_stats.clone());
             play_job.draw_cutoff = self.saved.draw_cutoff_for_key(&project_key(&p.repo));
         }
@@ -1594,6 +1643,9 @@ impl App {
                 if let Some(state) = repos.lock().unwrap().get_mut(&p.repo) {
                     state.activity = build_activity::BuildActivity::read(&target_dir(&p.repo));
                 }
+            }
+            if matches!(kind, Kind::Play(_) | Kind::Warm | Kind::ClearShaders | Kind::ClearRenderCache) {
+                repos.lock().unwrap().entry(p.repo.clone()).or_default().refresh_warm_history(&p);
             }
             {
                 let mut j = job.lock().unwrap();
@@ -1728,8 +1780,8 @@ fn cargo_artifacts(job: &Arc<Mutex<Job>>, ctx: &egui::Context, cargo: &mut Comma
 fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &Path, target: &Path) -> Result<(), String> {
     let workspace = cargo_workspace(dir)?;
     let metadata = rust_project::metadata(&workspace)?;
-    let victory = rust_project::is_victory(&workspace, &metadata, !p.custom);
-    let profile = if victory { detect_build_profile(&workspace) } else { "release" };
+    let player_binary = rust_project::victory_binary(&workspace, &metadata, !p.custom);
+    let profile = if player_binary.is_some() { detect_build_profile(&workspace) } else { "release" };
     let has_lockfile = workspace.join("Cargo.lock").is_file();
     let mut cargo = tools::cargo();
     cargo.args(["build", "--profile", profile, "--target-dir"]);
@@ -1738,11 +1790,13 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
         cargo.arg("--locked");
     }
     cargo.current_dir(&workspace);
-    if victory {
+    if let Some(bin) = player_binary {
         cargo.args(["-p", "victory"]);
         let configure_agility = agility::compatible(&metadata) && agility::windows_10()?;
         let native_agility = configure_agility && agility::native_feature(&metadata);
-        if native_agility || documented_scarlet_script(&workspace).is_some() { cargo.args(["--bin", "victory"]); }
+        if bin != "victory" || native_agility || documented_scarlet_script(&workspace).is_some() {
+            cargo.args(["--bin", bin]);
+        }
         if native_agility {
             cargo.args(["--features", "agility"]);
         }
@@ -1772,13 +1826,30 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
             }
         };
         if menu.is_some() { job.lock().unwrap().log.push("Detected a compatible F1 menu. Building PalmVI appearance support.".into()); }
+        let mut input_host = match offline_host::prepare(&workspace) {
+            Ok(edit) => edit,
+            Err(e) => {
+                job.lock().unwrap().log.push(format!("Optional offline input host unavailable: {e}"));
+                None
+            }
+        };
+        if input_host.is_some() {
+            job.lock().unwrap().log.push("Building offline camera and seat plugin support.".into());
+        }
         let mut result = cargo_artifacts(job, ctx, &mut cargo);
         if result.is_err() && !job.lock().unwrap().stopped {
-            if let Some(edit)=&mut input {
+            if let Some(edit) = &mut input {
                 if edit.remove_direct()? {
                     job.lock().unwrap().log.push("Retrying with the shared GameInput adapter.".into());
-                    result=cargo_artifacts(job,ctx,&mut cargo);
+                    result = cargo_artifacts(job, ctx, &mut cargo);
                 }
+            }
+        }
+        if result.is_err() && !job.lock().unwrap().stopped {
+            if let Some(mut edit) = input_host.take() {
+                edit.restore()?;
+                job.lock().unwrap().log.push("Retrying without the optional offline input host.".into());
+                result = cargo_artifacts(job, ctx, &mut cargo);
             }
         }
         if result.is_err() && !job.lock().unwrap().stopped {
@@ -1796,17 +1867,22 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
             }
             other => other?,
         };
-        let player = artifacts.iter().find(|a| a["target"]["name"] == "victory"
+        let player = artifacts.iter().find(|a| a["target"]["name"] == bin
             && a["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|v| v == "bin")))
-            .and_then(|a| a["executable"].as_str()).ok_or("Cargo did not report a victory executable")?;
+            .and_then(|a| a["executable"].as_str()).ok_or_else(|| format!("Cargo did not report the {bin} executable"))?;
         let executable = Path::new(player);
         let relative = executable.strip_prefix(target).map_err(|_| "Cargo reported a player outside the install folder")?;
         if !executable.is_file() { return Err(format!("the build made no {}", executable.display())); }
         if configure_agility {
             agility::configure(job, ctx, &cargo, executable, target, dir)?;
         }
+        #[cfg(windows)]
+        if controller::runtime_input::supports_offline_host(executable) {
+            job.lock().unwrap().log.push("Verified camera and seat host in the built player.".into());
+        }
         if let Some(mut input) = input { input.restore()?; }
         if let Some(mut menu) = menu { menu.restore()?; }
+        if let Some(mut edit) = input_host { edit.restore()?; }
         let record = target.join("victory-binary.txt");
         let temp = record.with_extension("tmp");
         std::fs::write(&temp, relative.to_str().ok_or("Invalid Cargo executable path")?)
@@ -2004,6 +2080,26 @@ fn pipeline_warm_up_creates_the_configured_cache_on_first_use() {
 
 /// Fills the same shader cache as Play, using the commands the installed fork exposes.
 fn warm(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) -> Result<(), String> {
+    let result = run_warm_pass(job, ctx, base, l);
+    let (key, stopped) = { let j = job.lock().unwrap(); (j.repo.clone(), j.stopped) };
+    if let Some(repo) = key {
+        use shader_history::{Outcome, Pass};
+        let (outcome, summary) = match &result {
+            Ok((summary, warnings)) => (if *warnings { Outcome::Partial } else { Outcome::Complete }, summary.clone()),
+            Err(_) if stopped => (Outcome::Stopped, "Warm-up stopped before completion.".into()),
+            Err(_) => (Outcome::Failed, "See the warm-up error in the session log.".into()),
+        };
+        let mut pass = Pass::new(Path::new(base.get_program()), installed_revision(&repo), outcome, summary);
+        pass.cache_root = launch_folder(base, "VICTORY_CACHE_DIR");
+        if let Err(error) = pass.write(&workspace(), &slug(&repo)) {
+            job.lock().unwrap().log.report(format!("Could not save the last shader warm-up result: {error}"));
+        }
+        job.lock().unwrap().last_warm = Some(pass);
+    }
+    result.map(|_| ())
+}
+
+fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) -> Result<(String, bool), String> {
     stage(job, ctx, "Warming up shaders (checking build support)");
     prepare_launch_folders(base)?;
     let files: Vec<PathBuf> = WARM_FILES.iter().map(|f| l.game_dir.join(f)).filter(|f| f.is_file()).collect();
@@ -2130,9 +2226,8 @@ fn warm(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) 
         if let Some((count, failed)) = *shader_totals.lock().unwrap() {
             job.lock().unwrap().log.report(format!("Shader totals: {count} cached, {failed} could not translate."));
             if count == 0 { return Err("The shader command completed with zero shaders cached".into()); }
-            if failed > 0 {
-                status = format!("{count} shaders cached · {failed} could not translate");
-            }
+            status = if failed > 0 { format!("{count} shaders cached · {failed} could not translate") }
+                else { format!("{count} shaders cached") };
         }
         if !separate_pipelines {
             if let Some((path, value)) = &stamp {
@@ -2143,8 +2238,9 @@ fn warm(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) 
         }
     }
     if warming_pipelines { status.push_str(&format!(" · {pipeline_status}")); }
-    job.lock().unwrap().warm_status = Some(status);
-    Ok(())
+    let warnings = status.contains("could not translate");
+    job.lock().unwrap().warm_status = Some(status.clone());
+    Ok((status, warnings))
 }
 
 /// Starts the installed build of `p`, warming its shaders first when the player asked for that.
@@ -2153,7 +2249,18 @@ fn game_command(exe: &Path, p: &Project, l: &Launch) -> Result<Command, String> 
     let packaged_overlay = (p.archive_exe.is_some() || (p.local_exe.is_some() && p.name.to_ascii_lowercase().contains("nvidia"))) && victory_help(&Command::new(exe), "play")
         .is_some_and(|help| ["--series-s", "--dlss", "--set", "--no-framegen-ready", "--res"].iter().all(|flag| supports_flag(&help, flag)));
     if nvidia_rt::supported(&root) || nvidia_rt::has_overlay_player(&root) || packaged_overlay {
-        return nvidia_rt::command(exe, &root, &p.repo, l);
+        let mut command = nvidia_rt::command(exe, &root, &p.repo, l)?;
+        if let Some(cache) = &l.shader_cache {
+            let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+            let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+            let mut launch = child_command(&command);
+            let mut value = std::ffi::OsString::from("VICTORY_CACHE_DIR=");
+            value.push(cache);
+            launch.stdin(std::process::Stdio::null()).args(&args[..end]).arg("--set").arg(value).args(&args[end..]);
+            launch.env("VICTORY_CACHE_DIR", cache);
+            command = launch;
+        }
+        return Ok(command);
     }
     let mut c = Command::new(exe);
     c.arg("run").arg(l.game_dir.join(EXE_NAME)).arg("--execute");
@@ -2164,6 +2271,7 @@ fn game_command(exe: &Path, p: &Project, l: &Launch) -> Result<Command, String> 
     }
     c.args(&l.args);
     victory_env(&mut c, p, l);
+    if let Some(cache) = &l.shader_cache { c.env("VICTORY_CACHE_DIR", cache); }
     Ok(c)
 }
 
@@ -2183,7 +2291,7 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
         let pad = controller::virtual_pad::connect(&l.controller, &mut command, job)?;
         #[cfg(windows)]
         let _prompt_folder = if command.get_args().any(|arg| Path::new(arg)==l.game_dir.join(EXE_NAME)) {
-            controller::prompts::for_session(&mut command,&l.game_dir,&l.controller,pad.is_none(),job)
+            controller::prompts::for_session(&mut command, &l.game_dir, &l.controller, pad.as_ref(), job)
         } else { None };
         let mut j = job.lock().unwrap();
         j.log.report("VIctory shader warm-up skipped: this profile launches a standalone program.");
@@ -2199,6 +2307,25 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
         });
     }
     let exe = project_exe(p)?;
+    #[cfg(windows)]
+    let baseline;
+    #[cfg(windows)]
+    let trial = job.lock().unwrap().input_trial.options;
+    #[cfg(windows)]
+    let l = if trial.camera && !trial.camera_actions && l.controller.uses_mapper()
+        && (l.controller.mode != controller::Mode::Universal || !controller::runtime_input::supports_camera_probe(&exe)) {
+        // For the native baseline, leave capture and pad visibility to the player.
+        // Preserve switches the user or repository explicitly supplied.
+        baseline = {
+            let mut launch = l.clone();
+            let generated = format!("{}\n", launch.controller.launch_switches());
+            if let Some(extra) = launch.extra.strip_prefix(&generated) {
+                launch.extra = extra.to_owned();
+            }
+            launch
+        };
+        &baseline
+    } else { l };
     job.lock().unwrap().log.report(format!(
         "Warm-up before Play: {}. Pipeline warm-up requested: {}.",
         if l.warm_first { "on" } else { "off" },
@@ -2206,11 +2333,29 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     ));
     let mut c = game_command(&exe, p, l)?;
     c.env("PALMVI_F1_STYLE", if l.original_f1_menu { "original" } else { "palmvi" });
+    let mut warm_base = l.warm_first.then(|| child_command(&c));
+    #[cfg(windows)]
+    let pad = controller::virtual_pad::connect(&l.controller, &mut c, job)?;
     let root = workspace();
-    let project_data = root.join("data").join(slug(&p.repo));
+    let data_root = root.join("data");
+    let project_data = data_root.join(slug(&p.repo));
+    let settings_source = saves::settings_source(&data_root, &project_data, choice);
     let slot = l.controller.mode.pause_slot();
     let mut pause_session = None;
     let data = saves::prepare_with(&project_data, choice, |data| {
+        if let Some(source) = &settings_source {
+            if let saves::LaunchSave::Copy(path) = choice {
+                let selected = path.parent().and_then(Path::parent)
+                    .ok_or_else(|| std::io::Error::other("The selected save has no settings folder."))?;
+                pause_preferences::copy_presets(selected, source, data)?;
+                saves::remember_settings_source(data, source)?;
+            }
+            match pause_preferences::Session::prepare_copy(data, slot) {
+                Ok(session) => pause_session = Some(session),
+                Err(e) => job.lock().unwrap().log.report(format!("Could not load {} pause-menu settings for this save copy: {e}", slot.label())),
+            }
+            return Ok(());
+        }
         if data == project_data && launch_folder(&c, "VICTORY_DATA_DIR").as_deref() != Some(data) {
             job.lock().unwrap().log.report("Game preferences use the project's external save storage.");
         } else {
@@ -2225,13 +2370,17 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     }).map_err(|error| format!("Could not prepare saves: {error}"))?;
     if data != project_data {
         c.env("VICTORY_DATA_DIR", &data);
+        if let Some(base) = &mut warm_base { base.env("VICTORY_DATA_DIR", &data); }
     }
     prepare_launch_folders(&c)?;
     if pause_session.is_some() {
         job.lock().unwrap().log.report(format!("Game pause-menu profile: {}", slot.label()));
     }
-    if l.warm_first {
-        if let Err(e) = warm(job, ctx, &c, l) {
+    if settings_source.is_some() {
+        job.lock().unwrap().log.report("Using in-game preferences associated with the copied save.");
+    }
+    if let Some(base) = warm_base {
+        if let Err(e) = warm(job, ctx, &base, l) {
             let mut job = job.lock().unwrap();
             if job.stopped { return Err("stopped".into()); }
             job.warm_status = Some("Warm-up failed · see log".into());
@@ -2243,9 +2392,7 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     }
     stage(job, ctx, "Playing");
     #[cfg(windows)]
-    let pad = controller::virtual_pad::connect(&l.controller, &mut c, job)?;
-    #[cfg(windows)]
-    let _prompt_folder = controller::prompts::for_session(&mut c,&l.game_dir,&l.controller,pad.is_none(),job);
+    let _prompt_folder = controller::prompts::for_session(&mut c, &l.game_dir, &l.controller, pad.as_ref(), job);
     {
         let mut job = job.lock().unwrap();
         job.log.command("Game launch", &c, true);
@@ -2297,7 +2444,8 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     });
     if let Some(session) = pause_session.filter(|_| started) {
         match session.finish() {
-            Ok(true) => job.lock().unwrap().log.report(format!("Saved this project's {} pause-menu settings.", slot.label())),
+            Ok(true) => job.lock().unwrap().log.report(format!("Saved {} pause-menu settings for {}.", slot.label(),
+                if settings_source.is_some() { "this save copy" } else { "this project" })),
             Ok(false) => {}
             Err(e) => job.lock().unwrap().log.report(format!("Could not save this project's {} pause-menu settings: {e}", slot.label())),
         }
@@ -2336,12 +2484,16 @@ fn run_process<T>(
 ) -> Result<std::process::ExitStatus, String> {
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(c);
+    #[cfg(windows)]
+    let vehicle_trial = playing_repo.and_then(|_| input_tests::prepare_vehicle(job, c));
     let mut child = c.spawn().map_err(|e| format!("could not start {:?}: {e}", c.get_program()))?;
     let session = playing_repo.and_then(|repo| {
         let job = job.lock().unwrap();
         job.play_stats.as_ref().map(|history| Arc::new(history.start_with_cutoff(project_key(repo), job.draw_cutoff)))
     });
     let process_lifetime = spawned(child.id());
+    #[cfg(windows)]
+    let input_trial = playing_repo.and_then(|_| input_tests::begin(job, child.id(), vehicle_trial));
     #[cfg(windows)]
     let caption = session.as_ref().map(|s| window_metrics::watch(child.id(), s.clone()));
     let (out, err) = (child.stdout.take(), child.stderr.take());
@@ -2358,6 +2510,8 @@ fn run_process<T>(
                     session.observe(&line);
                 }
                 let mut j = job.lock().unwrap();
+                #[cfg(windows)]
+                let line = input_tests::timestamp_vehicle_event(&mut j.input_trial, &line).unwrap_or(line);
                 j.log.push(line);
                 drop(j);
                 ctx.request_repaint();
@@ -2380,7 +2534,9 @@ fn run_process<T>(
                 }
                 nvidia_restart::Event::Line(line) => {
                     if let Some(session) = &session { session.observe(&line); }
-                    job.lock().unwrap().log.push(line);
+                    let mut state = job.lock().unwrap();
+                    let line = input_tests::timestamp_vehicle_event(&mut state.input_trial, &line).unwrap_or(line);
+                    state.log.push(line);
                 }
             }
             ctx.request_repaint();
@@ -2394,6 +2550,8 @@ fn run_process<T>(
     for t in [a, b].into_iter().flatten() {
         let _ = t.join();
     }
+    #[cfg(windows)]
+    drop(input_trial);
     if let Some(session) = session {
         session.stop_clock();
         job.lock().unwrap().log.report(session.summary());

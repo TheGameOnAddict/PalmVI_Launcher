@@ -103,6 +103,72 @@ pub(crate) mod palmvi_native {
         *GAIN.get_or_init(|| std::env::var("PALMVI_MOUSE_DEVICE_GAIN").ok()?.parse::<f32>().ok()
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.1, 5.0)))
     }
+    pub(crate) fn probe_active() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("PALMVI_CAMERA_PROBE_V1").as_deref() == Ok("1"))
+    }
+    // Optional game-action experiment. The SDK plugin consumes count totals on
+    // the game's script tick. It never takes ownership of the window's raw mouse.
+    mod camera_action {
+        use std::{ffi::c_void, ptr::null, sync::{OnceLock, atomic::{AtomicU32, Ordering::SeqCst}}};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(file: *mut c_void, attributes: *const c_void, protect: u32,
+                high: u32, bytes: u32, name: *const u16) -> *mut c_void;
+            fn MapViewOfFile(handle: *mut c_void, access: u32, high: u32, low: u32, bytes: usize) -> *mut c_void;
+            fn GetLastError() -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetTickCount() -> u32;
+        }
+        // One writer under the input reader's State mutex. Focus transitions
+        // can originate on the window thread, so they have a separate epoch.
+        static EPOCH: AtomicU32 = AtomicU32::new(0);
+        pub(super) fn reset() { EPOCH.fetch_add(1, SeqCst); }
+        pub(super) fn publish(x: i32, y: i32, captured: bool, gain: f32) -> bool {
+            static VIEW: OnceLock<Option<usize>> = OnceLock::new();
+            let Some(address) = *VIEW.get_or_init(|| {
+                if !super::probe_active() { return None; }
+                let token = std::env::var("PALMVI_CAMERA_ACTION_V1").ok()?;
+                if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+                let name: Vec<_> = format!("Local\\PalmVI-camera-action-{token}-{}", std::process::id())
+                    .encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    let map = CreateFileMappingW((-1isize) as _, null(), 4, 0, 32, name.as_ptr());
+                    if map.is_null() {
+                        eprintln!("PalmVI camera action: could not create mouse stream: {}", std::io::Error::last_os_error());
+                        return None;
+                    }
+                    if GetLastError() == 183 {
+                        CloseHandle(map);
+                        eprintln!("PalmVI camera action: duplicate session stream");
+                        return None;
+                    }
+                    let view = MapViewOfFile(map, 2, 0, 0, 32);
+                    // Keep the handle open for discovery by the script plugin
+                    // for the remainder of this player's lifetime.
+                    if view.is_null() {
+                        let error = std::io::Error::last_os_error();
+                        CloseHandle(map);
+                        eprintln!("PalmVI camera action: could not map mouse stream: {error}");
+                        return None;
+                    }
+                    eprintln!("PalmVI camera action: gameplay mouse stream ready");
+                    Some(view as usize)
+                }
+            }) else { return false };
+            let words = unsafe { &*(address as *const [AtomicU32; 8]) };
+            words[0].fetch_add(1, SeqCst);
+            words[1].store(unsafe { GetTickCount() }, SeqCst);
+            words[2].store(EPOCH.load(SeqCst), SeqCst);
+            words[3].store(u32::from(captured), SeqCst);
+            words[4].fetch_add(x as u32, SeqCst);
+            words[5].fetch_add(y as u32, SeqCst);
+            words[6].store(gain.to_bits(), SeqCst);
+            words[7].store(1, SeqCst);
+            words[0].fetch_add(1, SeqCst);
+            true
+        }
+    }
     pub(crate) fn device_delta() -> Option<(i64,i64)> {
         device_gain()?;
         if !CAPTURED.load(Relaxed) { return None; }
@@ -126,12 +192,13 @@ pub(crate) mod palmvi_native {
         let reading = device.read.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(350));
         if (x != 0 || y != 0) && device.using_device != reading {
             device.using_device = reading;
-            eprintln!("PalmVI camera: {}", if reading {"game is reading native mouse motion"} else {"game stopped reading mouse motion; using the calibrated right stick"});
+            eprintln!("PalmVI camera: {}", if reading {"game is reading native mouse motion"} else if probe_active() {"mouse reads stopped; test keeps the right stick centered"} else {"game stopped reading mouse motion; using the calibrated right stick"});
         }
         reading
     }
     fn release() {
         if CAPTURED.swap(false, Relaxed) {
+            camera_action::reset();
             let mut device = MOUSE_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
             *device = DeviceMotion::default();
             unsafe {
@@ -230,6 +297,7 @@ pub(crate) mod palmvi_native {
         last: Option<Instant>,
         pending: i32,
         pulse: Option<(u16, Instant)>,
+        probe_swipe: Option<(Instant, [i64; 2])>,
     }
     pub(crate) fn read() -> Option<(u16, u8, u8, i16, i16, i16, i16)> {
         let cfg = config()?;
@@ -241,6 +309,7 @@ pub(crate) mod palmvi_native {
         let hwnd = WINDOW.load(Relaxed) as HWND;
         if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd {
             release();
+            camera_action::publish(0, 0, false, 0.0);
             *st = State::default();
             return Some((0, 0, 0, 0, 0, 0, 0));
         }
@@ -287,7 +356,9 @@ pub(crate) mod palmvi_native {
             DY.store(0, Relaxed);
             CAPTURED.store(true, Relaxed);
             let source = if RAW.load(Relaxed) { "raw mouse counts" } else { "cursor-position fallback" };
-            if player_classic_mouse() {
+            if probe_active() {
+                eprintln!("PalmVI camera probe: captured {source}; right stick held at zero.");
+            } else if player_classic_mouse() {
                 eprintln!("PalmVI camera capture: {source}; original right-stick response.");
             } else {
                 eprintln!("PalmVI camera capture: {source}; calibrated right-stick full speed {:.0} counts/s.", 1000.0/cfg.gain);
@@ -324,7 +395,22 @@ pub(crate) mod palmvi_native {
                     SetCursorPos(origin.x + rc.right / 2, origin.y + rc.bottom / 2);
                 }
             }
-            if deliver_mouse(x, y, cfg.invert, now) {
+            let action = camera_action::publish(x, if cfg.invert { y.saturating_neg() } else { y },
+                true, device_gain().unwrap_or(1.0));
+            let mouse_read = !action && deliver_mouse(x, y, cfg.invert, now);
+            if probe_active() {
+                if st.probe_swipe.is_some_and(|(last, _)| now.duration_since(last) >= Duration::from_millis(200)) {
+                    let (_, [dx, dy]) = st.probe_swipe.take().unwrap();
+                    eprintln!("PalmVI camera probe: swipe dx={dx} dy={dy} input counts; right stick 0,0");
+                }
+                if x != 0 || y != 0 {
+                    let (last, counts) = st.probe_swipe.get_or_insert((now, [0; 2]));
+                    *last = now;
+                    counts[0] += i64::from(x);
+                    counts[1] += i64::from(y);
+                }
+            }
+            if mouse_read || probe_active() {
                 st.xy = [MouseAxis::default(); 2];
             } else {
                 for (i, d) in [x, y].into_iter().enumerate() {
@@ -349,7 +435,9 @@ pub(crate) mod palmvi_native {
                 }
             }
         } else {
+            camera_action::publish(0, 0, false, 0.0);
             st.xy = [MouseAxis::default(); 2];
+            st.probe_swipe = None;
             st.pending = 0;
             st.pulse = None;
         }
@@ -362,8 +450,8 @@ pub(crate) mod palmvi_native {
             255 * u8::from(keys[7]),
             stick(axis(19, 18) as f32),
             stick(axis(16, 17) as f32),
-            stick(axis(23, 22) as f32 + look_x),
-            stick(axis(20, 21) as f32 + if cfg.invert { look_y } else { -look_y }),
+            if probe_active() { 0 } else { stick(axis(23, 22) as f32 + look_x) },
+            if probe_active() { 0 } else { stick(axis(20, 21) as f32 + if cfg.invert { look_y } else { -look_y }) },
         ))
     }
 }

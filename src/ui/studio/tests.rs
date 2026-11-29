@@ -119,6 +119,36 @@ impl Harness {
         self.click_at(response.rect.center());
     }
 }
+#[cfg(windows)]
+#[test]
+fn input_diagnostics_can_be_armed_and_canceled_for_one_project() {
+    let mut h = Harness::new();
+    let repo = "example/ocean";
+    h.settle();
+    h.click("Ocean Drive");
+    h.click("Project settings");
+    h.click("CONTROLS");
+    assert!(!h.labels.contains_key("Isolate mouse look"));
+    h.click("Input diagnostics");
+    assert_eq!(h.app.input_test_options(repo), Default::default());
+    h.click("Detect vehicle and seat");
+    h.click("Save HUD reference images");
+    assert!(h.labels.contains_key("Input diagnostics · Enabled"));
+    let selected = h.app.input_test_options(repo);
+    assert!(selected.seat && selected.capture_hud);
+    let restored: Saved = serde_json::from_value(serde_json::to_value(&h.app.saved).unwrap()).unwrap();
+    let options = &mut h.app.saved.project_launch.get_mut(repo).unwrap().input_options;
+    assert_eq!(options.for_play(), selected);
+    let subsequent = options.for_play();
+    assert_eq!(subsequent, crate::input_tests::Options { capture_hud: false, ..selected });
+    assert_eq!(restored.project_launch[repo].input_options, subsequent);
+    assert_eq!(h.app.input_test_options("example/other"), Default::default());
+    assert_eq!(h.app.input_test_active(repo), (false, false));
+    assert!(!h.labels.contains_key("Failed entry"));
+    h.click("Detect vehicle and seat");
+    assert_eq!(h.app.input_test_options(repo), Default::default());
+}
+
 /// Runs inside the isolated local-Git integration fixture.
 pub(crate) fn click_library_build(project: &Project, action: &str) {
     let mut h = Harness::new();
@@ -315,8 +345,8 @@ fn library_profile_quick_choices_and_legacy_settings_round_trip() {
     h.settle();
     assert!(h.labels.contains_key(&url));
     let fps_label = h.at("AVERAGE FPS");
-    assert!(h.at(&url).x < copy.x && copy.x - fps_label.x < 204.0);
-    assert!(copy.y < fps_label.y);
+    assert!(fps_label.x < h.at(&url).x && h.at(&url).x < copy.x);
+    assert!(h.at("Ocean Drive").y < copy.y);
     h.click_at(link);
     assert_eq!(h.opened.as_deref(), Some(url.as_str()));
     h.click_at(copy);
@@ -334,7 +364,8 @@ fn library_profile_quick_choices_and_legacy_settings_round_trip() {
     assert!(h.labels.contains_key("Output resolution"));
     h.click("Use global settings");
     assert_eq!(h.app.saved.graphics_for(repo).render_scale, 0.75);
-    h.click("Notes");
+    h.click("Overview");
+    h.click("Profile notes");
     assert_eq!(h.app.saved.project_launch[repo].notes, "Existing notes");
     h.click("Overview");
     h.click("Open save picker");
@@ -357,7 +388,8 @@ fn save_edit_and_restore_a_named_setup_from_the_launch_page() {
     let key = "example/ocean";
     h.settle();
     h.click("Ocean Drive");
-    h.click("Launch settings");
+    h.click("Project settings");
+    h.click("LAUNCH SETTINGS");
     h.click("Name your preset");
     h.frame(vec![Event::Text("Weekend setup".into())]);
     h.settle();
@@ -382,7 +414,8 @@ fn profile_launch_cards_stack_when_narrow_and_manage_opens_the_presets_tab() {
     let mut h = Harness::new();
     h.settle();
     h.click("Ocean Drive");
-    h.click("Launch settings");
+    h.click("Project settings");
+    h.click("LAUNCH SETTINGS");
     assert!((h.at("Project sources").y - h.at("My presets").y).abs() < 5.0);
     h.size = vec2(960.0, 820.0);
     h.settle();
@@ -404,7 +437,8 @@ fn detected_script_can_be_copied_without_applying_or_losing_its_project_link() {
     h.app.saved.custom[0].local_exe = Some(dir.join("victory.exe").display().to_string());
     h.settle();
     h.click("Ocean Drive");
-    h.click("Launch settings");
+    h.click("Project settings");
+    h.click("LAUNCH SETTINGS");
     h.click("Save a copy");
     let key = "example/ocean";
     assert!(h.app.saved.project_launch[key].switches.is_none());
@@ -425,7 +459,7 @@ fn detected_script_can_be_copied_without_applying_or_losing_its_project_link() {
 fn manager_creates_multiple_presets_without_a_project_and_edits_independently() {
     let mut h = Harness::new();
     h.settle();
-    h.click("Activity / Presets");
+    h.click("Activity");
     h.click("PRESETS");
     for name in ["Morning", "Evening"] {
         h.click("New preset");
@@ -450,7 +484,8 @@ fn manager_creates_multiple_presets_without_a_project_and_edits_independently() 
     assert_eq!(h.app.saved.launch_presets[0].args, "");
     h.click("Library");
     h.click("Ocean Drive");
-    h.click("Launch settings");
+    h.click("Project settings");
+    h.click("LAUNCH SETTINGS");
     h.click("Evening");
     // The expanded preset's actions can sit below the profile viewport.
     if !h.labels.contains_key("Use for this project") {
@@ -549,7 +584,8 @@ fn controls_navigation_fits_narrow_profile_and_hides_title_presets_for_standalon
     h.app.saved.custom[0].archive_exe = Some("companion.exe".into());
     h.settle();
     h.click("Ocean Drive");
-    h.click("Controls");
+    h.click("Project settings");
+    h.click("CONTROLS");
     h.click("Mouse & keyboard");
     for label in ["Bindings", "Camera", "Keycaps", "Mouse & keyboard"] {
         let pos = h.at(label);
@@ -564,21 +600,23 @@ fn project_control_layout_stays_local_and_input_selects_game_presets() {
     h.size = vec2(1440.0, 1080.0);
     h.settle();
     h.click("Ocean Drive");
-    h.click("Controls");
+    h.click("Project settings");
+    h.click("CONTROLS");
     h.click("Customize for project");
     h.click("Mouse & keyboard");
     assert_eq!(h.app.saved.controller.mode, crate::controller::Mode::Runner);
     let profile = &h.app.saved.project_launch["example/ocean"];
     assert_eq!(profile.controller.as_ref().unwrap().mode, crate::controller::Mode::Universal);
     h.click("Camera");
-    h.at("Calibrated mouse response");
+    h.at("Direct mouse sensitivity");
     h.click("Keycaps");
     assert!(h.labels.contains_key("In-game keycaps"));
     assert!(!h.labels.contains_key("Game presets"));
     assert!(h.labels.contains_key("Mouse & keyboard settings"));
     h.click("Use global layout");
     assert!(h.app.saved.project_launch["example/ocean"].controller.is_none());
-    h.click("Launch settings");
+    h.click("Project settings");
+    h.click("LAUNCH SETTINGS");
     assert!(!h.labels.contains_key("Game settings presets"));
 }
 
@@ -626,7 +664,7 @@ fn fps_column_sorts_measured_projects_and_profile_resets_one_average() {
     h.click("AVG FPS ↓");
     assert!(h.at("25.0").y < h.at("50.0").y && h.at("50.0").y < h.at("Missing").y);
     h.click("25.0");
-    assert!(h.at("AVERAGE FPS").y > h.at(&glyph::COPY.to_string()).y);
+    assert!(h.at("AVERAGE FPS").x < h.at(&glyph::COPY.to_string()).x);
     assert!(h.at("PLAYTIME").x > h.at("AVERAGE FPS").x);
     h.click("25.0 FPS");
     h.click("All renderer readings");
@@ -638,7 +676,7 @@ fn fps_column_sorts_measured_projects_and_profile_resets_one_average() {
 }
 
 #[test]
-fn profile_actions_and_stats_share_the_right_column_at_both_window_sizes() {
+fn profile_actions_and_stats_share_the_left_column_at_both_window_sizes() {
     let mut h = Harness::new();
     h.settle();
     h.click("Ocean Drive");
@@ -650,13 +688,61 @@ fn profile_actions_and_stats_share_the_right_column_at_both_window_sizes() {
         let fps = h.at("AVERAGE FPS");
         let time = h.at("PLAYTIME");
         let folder = h.at(&glyph::FOLDER.to_string());
-        assert!((update.y - play.y).abs() < 2.0 && update.x < play.x);
-        assert!(size.x - play.x < 200.0 && size.x - fps.x < 430.0);
-        assert!(fps.x > h.at("Ocean Drive").x);
-        assert!(update.x - fps.x < 90.0 && play.x - fps.x < 300.0);
-        assert!(play.y < folder.y && folder.y < time.y);
-        assert!((fps.y - time.y).abs() < 1.0 && time.x < folder.x);
+        assert!(play.y < fps.y && fps.y < update.y);
+        assert!(play.x > update.x && play.x < time.x + 50.0);
+        let title = h.at("Ocean Drive");
+        assert!(play.x < title.x && update.x < title.x && time.x < title.x);
+        assert!(h.at("SHADERS CACHED").x > time.x);
+        assert!(play.y < fps.y && fps.y < h.at("No pass recorded").y);
+        assert!((fps.y - time.y).abs() < 1.0 && fps.x < time.x);
+        assert!(folder.x > update.x);
     }
+}
+
+#[test]
+fn save_manager_opens_from_the_top_navigation() {
+    let mut h = Harness::new();
+    h.settle();
+    h.click("Saves");
+    assert!(h.app.view == View::Saves);
+    h.at("Save manager");
+    h.at("Scan for saves");
+    h.at("Import save ZIP");
+}
+
+#[test]
+fn shader_indicator_distinguishes_live_previous_build_and_cleared_results() {
+    use crate::shader_history::{Outcome, Pass};
+    let mut h = Harness::new();
+    let repo = "example/ocean";
+    let pass = Pass::new(std::path::Path::new("example.exe"), None, Outcome::Partial, "1 shader failed".into());
+    h.settle();
+    h.click("Ocean Drive");
+    let job = h.app.project_jobs.start(repo, false, "Warming up shaders").unwrap();
+    h.settle();
+    assert!(h.labels.contains_key("In progress"));
+    {
+        let mut job = job.lock().unwrap();
+        job.last_warm = Some(pass.clone());
+        job.stage = "Playing".into();
+    }
+    h.settle();
+    assert!(h.labels.contains_key("Completed with skips"));
+    job.lock().unwrap().running = false;
+    h.app.repos.lock().unwrap().get_mut(repo).unwrap().last_warm = Some((pass, true));
+    h.settle();
+    assert!(h.labels.contains_key("Previous build"));
+    {
+        let mut repos = h.app.repos.lock().unwrap();
+        let state = repos.get_mut(repo).unwrap();
+        state.last_warm = None;
+        state.shader_cache_seen = true;
+    }
+    h.settle();
+    assert!(h.labels.contains_key("Cache present"));
+    h.app.repos.lock().unwrap().get_mut(repo).unwrap().shader_cache_seen = false;
+    h.settle();
+    assert!(h.labels.contains_key("No pass recorded"));
 }
 
 #[test]
@@ -672,9 +758,10 @@ fn navigation_sharing_and_import_fit_the_minimum_window() {
     h.app.saved.pinned.push(community.repo.clone());
     *h.app.projects.lock().unwrap() = Some(Ok(vec![community]));
     h.settle();
-    for label in ["CPU", "GPU", "vs PS5", "Sharing mode"] {
+    for label in ["Library", "Discover", "Activity", "CPU", "GPU", "vs PS5", "Sharing mode"] {
         assert!(h.at(label).y < 60.0);
     }
+    assert!(h.at("Activity").x < h.at("CPU").x);
     assert!(h.at("Game files ready").y > h.size.y - 26.0);
     let info = h.at(&'\u{E946}'.to_string());
     let update = h.at(&glyph::SYNC.to_string());
@@ -692,13 +779,18 @@ fn navigation_sharing_and_import_fit_the_minimum_window() {
     h.click("Discover");
     assert!(h.app.view == View::Discover);
     assert!(h.labels.contains_key("AMD") && h.labels.contains_key("vs PS5"));
-    h.click("Activity / Presets");
+    h.click("Activity");
     assert!(h.app.view == View::Activity);
     h.click("Library");
     h.click("Ocean Drive");
     let logs_tab = h.labels["Live logs"][0];
     h.click_at(logs_tab);
     assert!(!h.labels.contains_key("Next launch  ›"));
+    h.click("Project settings");
+    h.click("GRAPHICS");
+    h.click("Live logs");
+    h.click("Project settings");
+    assert!(h.labels.contains_key("Graphics preset"));
     h.click("Sharing mode");
     assert!(h.app.screenshot_projects.is_some());
     assert!(!h.labels.contains_key("Ocean Drive") && !h.labels.contains_key("Copy repo link"));

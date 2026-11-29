@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SAVE_PATH: &str = "7952987A/saves";
+const SETTINGS_SOURCE: &str = "palmvi-settings-source";
 
 pub fn delete_save(workspace: &Path, source: &Path) -> io::Result<PathBuf> {
     let workspace = workspace.canonicalize()?;
@@ -57,6 +58,65 @@ pub enum LaunchSave {
     Copy(PathBuf),
 }
 
+/// Find the managed project that owns the in-game preferences associated with this save.
+pub fn settings_source(data_root: &Path, project: &Path, choice: &LaunchSave) -> Option<PathBuf> {
+    let root = data_root.canonicalize().ok()?;
+    let (owner, data) = match choice {
+        LaunchSave::Fresh => return None,
+        LaunchSave::Continue => (project.canonicalize().ok()?, active_data(project).ok()?),
+        LaunchSave::Copy(path) => {
+            let path = path.canonicalize().ok()?;
+            let data = path.parent()?.parent()?.to_owned();
+            if path != data.join(SAVE_PATH) { return None; }
+            let relative = data.strip_prefix(&root).ok()?;
+            let mut parts = relative.iter();
+            let owner = root.join(parts.next()?);
+            if let Some(profiles) = parts.next() {
+                if profiles != "profiles"
+                    || !parts.next().and_then(|id| id.to_str())
+                        .is_some_and(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+                    || parts.next().is_some() {
+                    return None;
+                }
+            }
+            (owner, data)
+        }
+    };
+    let source = fs::read_to_string(data.join(SETTINGS_SOURCE)).ok()
+        .filter(|name| {
+            let mut parts = Path::new(name).components();
+            matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
+        })
+        .map_or(owner, |name| root.join(name));
+    if source.parent() != Some(root.as_path()) || source == project.canonicalize().unwrap_or_else(|_| project.to_owned()) {
+        return None;
+    }
+    Some(source)
+}
+
+pub fn remember_settings_source(data: &Path, source: &Path) -> io::Result<()> {
+    let name = source.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid settings source"))?;
+    fs::write(data.join(SETTINGS_SOURCE), name)
+}
+
+#[test]
+fn a_copied_save_keeps_its_settings_source_when_continued() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source_project");
+    let target = root.path().join("target_project");
+    let saves = source.join("profiles/1").join(SAVE_PATH);
+    fs::create_dir_all(&saves)?;
+    fs::write(saves.join("slot"), b"local progress")?;
+    let choice = LaunchSave::Copy(saves);
+    let owner = settings_source(root.path(), &target, &choice).unwrap();
+    assert_eq!(owner, source.canonicalize()?);
+    prepare_with(&target, &choice, |data| remember_settings_source(data, &owner))?;
+    assert_eq!(settings_source(root.path(), &target, &LaunchSave::Continue), Some(owner));
+    assert_eq!(settings_source(root.path(), &target, &LaunchSave::Fresh), None);
+    Ok(())
+}
+
 pub fn active_data(project: &Path) -> io::Result<PathBuf> {
     match fs::read_to_string(project.join("active-save")) {
         Ok(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
@@ -82,6 +142,32 @@ pub fn active_data(project: &Path) -> io::Result<PathBuf> {
 pub fn save_folder(project: &Path) -> Option<PathBuf> {
     let path = active_data(project).ok()?.join(SAVE_PATH);
     contains_files(&path).then_some(path)
+}
+
+pub fn discover_external(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    use std::collections::BTreeSet;
+    let mut found = BTreeSet::new();
+    for root in roots {
+        let data_dirs = [root.clone(), root.join("data"), root.join("storage"), root.join("userdata"), root.join("save")];
+        for dir in data_dirs {
+            if let Some(path) = save_folder(&dir).and_then(|path| path.canonicalize().ok()) {
+                found.insert(path);
+            }
+            found.extend(previous_saves(&dir).into_iter().filter_map(|(_, path)| path.canonicalize().ok()));
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn finds_direct_launch_saves_once_without_mutating_them() {
+    let root = tempfile::tempdir().unwrap();
+    let slot = root.path().join("data").join(SAVE_PATH);
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(slot.join("slot"), b"progress").unwrap();
+    let discovered = discover_external([root.path().to_owned(), root.path().join("data")]);
+    assert_eq!(discovered, vec![slot.canonicalize().unwrap()]);
+    assert_eq!(fs::read(slot.join("slot")).unwrap(), b"progress");
 }
 
 pub fn previous_saves(project: &Path) -> Vec<(String, PathBuf)> {

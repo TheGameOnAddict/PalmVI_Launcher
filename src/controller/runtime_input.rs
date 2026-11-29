@@ -1,4 +1,8 @@
 use std::{fs, io::Read, path::Path};
+#[path = "vehicle_events.rs"]
+mod vehicle_events;
+#[path = "gameinput_mouse_trial.rs"]
+mod gameinput_mouse_trial;
 
 const READER: &str = include_str!("../../data/palmvi_pad_reader.rs");
 const PAD_FN: &str = "fn pad(&mut self, slot: usize) -> Option<PadState> {";
@@ -6,6 +10,37 @@ const HOST: &str = "impl Source for Host {";
 const NATIVE: &[u8] = b"gameinput: raw mouse input on the title's window";
 pub(crate) const CHANNEL: &str = "PALMVI_GAMEINPUT_V1";
 pub(crate) const PAD_BUTTONS: &str = "PALMVI_PAD_BUTTONS_V1";
+pub(crate) const CAMERA_PROBE: &str = "PALMVI_CAMERA_PROBE_V1";
+pub(super) const MOUSE_TRIAL: &str = "PALMVI_GAMEINPUT_MOUSE_TRIAL_V1";
+pub(super) const MOUSE_ONLY_STARTUP: &str = "PALMVI_MOUSE_ONLY_STARTUP_V1";
+pub(super) fn supports_mouse_only_startup(executable: &Path) -> bool {
+    detect_marker(executable, &[(MOUSE_ONLY_STARTUP.as_bytes(), ())]).is_some()
+}
+pub(super) fn supports_mouse_trial(executable: &Path) -> bool {
+    detect_marker(executable, &[(MOUSE_TRIAL.as_bytes(), ())]).is_some()
+}
+
+pub(super) fn supports_pad_channel(executable: &Path) -> bool {
+    detect_marker(executable, &[(CHANNEL.as_bytes(), ())]).is_some()
+}
+
+pub(crate) fn supports_camera_probe(executable: &Path) -> bool {
+    // Install this final-output probe only after matching both mouse paths.
+    detect_marker(executable, &[(b"PalmVI camera probe: GameInput right stick 0,0", ())]).is_some()
+}
+
+pub(crate) fn supports_camera_actions(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"PalmVI camera action: gameplay mouse stream ready", ())]).is_some()
+}
+
+pub(super) fn is_omega_player(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"VICTORY_OMEGA_TRAINER", ())]).is_some()
+        && detect_marker(executable, &[(b"VICTORY_GAME_KEYBOARD", ())]).is_some()
+}
+
+pub(crate) fn supports_offline_host(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"PALMVI_OFFLINE_INPUT_HOST_V1", ())]).is_some()
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Support {
@@ -32,6 +67,14 @@ pub(crate) fn supports_button_swaps(executable: &Path) -> bool {
 
 pub(crate) fn supports_scheme_hud(executable: &Path) -> bool {
     detect_marker(executable, &[(b"PALMVI_HUD_ART_V1", ())]).is_some()
+}
+
+pub(crate) fn supports_seat_hud(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"PALMVI_HUD_VISIBLE_V1", ())]).is_some()
+}
+
+pub(super) fn supports_stock_prompt_switch(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"VICTORY_PROMPTS", ())]).is_some()
 }
 
 // Markers are listed by priority and can span two chunks in a compiled executable.
@@ -121,6 +164,12 @@ impl Edits {
     }
 }
 pub(crate) fn prepare(root: &Path) -> Result<Option<Edits>, String> {
+    let mut edits = prepare_existing(root)?.unwrap_or(Edits { shared: vec![], direct: vec![] });
+    edits.shared.extend(gameinput_mouse_trial::prepare(root)?);
+    Ok((!edits.shared.is_empty() || !edits.direct.is_empty()).then_some(edits))
+}
+
+fn prepare_existing(root: &Path) -> Result<Option<Edits>, String> {
     use crate::source_edit::SourceEdit;
     let input = "crates/victory-hle/src/modules/gameinput.rs";
     let lifecycle = "crates/victory-hle/src/modules/lifecycle.rs";
@@ -128,6 +177,7 @@ pub(crate) fn prepare(root: &Path) -> Result<Option<Edits>, String> {
         shared: vec![],
         direct: vec![],
     };
+    edits.shared.extend(vehicle_events::prepare(root)?);
     let poll = "std::array::from_fn(|slot| source.pad(slot)";
     if let Some(buttons) = SourceEdit::insert(root, input, "// PalmVI physical pad buttons",
         format!("\n// PalmVI physical pad buttons\n{}\n", include_str!("../../data/palmvi_pad_buttons.rs")),
@@ -167,6 +217,11 @@ pub(crate) fn prepare(root: &Path) -> Result<Option<Edits>, String> {
             .all(|a| s[start..end].contains(a))
             .then_some(end)
     };
+    if let Some(cursor) = SourceEdit::insert(root, lifecycle, "// PalmVI captured camera cursor",
+        format!("\n{}\n", include_str!("../../data/palmvi_camera_cursor.rs")),
+        |s| s.contains("wm::GetForegroundWindow").then(|| locate(s)).flatten())? {
+        edits.shared.push(cursor);
+    }
     let Some(window) = SourceEdit::insert(root,lifecycle,"// PalmVI title window input",
         "\n// PalmVI title window input\nif super::gameinput::palmvi_native::message(hwnd,message,wparam,lparam) { return 1; }\n".into(),locate)?
         else { return Ok(Some(edits)); };
@@ -198,9 +253,48 @@ pub(crate) fn prepare(root: &Path) -> Result<Option<Edits>, String> {
                     rest[start..].trim_start().starts_with("let delta = crate::modules::lifecycle::captured_mouse_delta()?;").then_some(host+start) })?;
             if let Some(producer) = producer {
                 let consumer = SourceEdit::insert(root,input,"// PalmVI mouse device consumed",
-                    "\n// PalmVI mouse device consumed\n#[cfg(windows)] palmvi_native::device_read();\n".into(),
+                    "\n// PalmVI mouse device consumed\n#[cfg(windows)] { palmvi_native::device_read(); if palmvi_native::probe_active() { static FIRST: std::sync::Once = std::sync::Once::new(); FIRST.call_once(|| eprintln!(\"PalmVI camera probe: GetMouseState returned a sample\")); } }\n".into(),
                     |s| { let begin=s.find(getter)?; Some(begin+s[begin..].find(consumed)?+consumed.len()) })?;
-                if let Some(consumer) = consumer { edits.direct.extend([producer,consumer]); }
+                if let Some(consumer) = consumer {
+                    edits.direct.extend([producer,consumer]);
+                    let guard = SourceEdit::insert(root, input, "// PalmVI isolated look probe",
+                        r#"
+            // PalmVI isolated look probe
+            #[cfg(windows)]
+            if palmvi_native::probe_active() {
+                let mut sample = *state;
+                sample.right_x = 0.0;
+                sample.right_y = 0.0;
+                unsafe { out.write(sample) };
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| eprintln!("PalmVI camera probe: GameInput right stick 0,0"));
+                return true;
+            }
+"#.into(), |source| {
+                        let signature = "extern \"system\" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {";
+                        let arm = "Value::Pad(state) if !out.is_null() => {";
+                        let body = source.find(signature)? + signature.len();
+                        let getter = source[body..].split_once("\n}")?.0;
+                        if !getter.contains("unsafe { out.write(*state) }") || !source.contains("right_x: f32") || !source.contains("right_y: f32") { return None; }
+                        Some(body + getter.find(arm)? + arm.len())
+                    })?;
+                    if let Some(guard) = guard { edits.direct.push(guard); }
+                    let details = SourceEdit::insert(root, input, "// PalmVI mouse descriptor observation",
+                        r#"
+    // PalmVI mouse descriptor observation
+    #[cfg(windows)]
+    if palmvi_native::probe_active() && !this.is_null() && unsafe { (*this).index == MOUSE } {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| eprintln!("PalmVI camera probe: game requested mouse device details"));
+    }
+"#.into(), |source| {
+                        let signature = "extern \"system\" fn device_info(this: *const Device) -> *const DeviceInfo {";
+                        let start = source.find(signature)? + signature.len();
+                        (source[start..].split_once("\n}")?.0.contains("unsafe { &(*this).info }")
+                            && source.contains("const MOUSE: usize") && source.contains("index: usize")).then_some(start)
+                    })?;
+                    if let Some(details) = details { edits.direct.push(details); }
+                }
             }
         }
     }
@@ -216,6 +310,69 @@ mod tests {
         process::{Command, Stdio},
     };
     use std::{io::Write, path::PathBuf};
+
+    #[test]
+    fn unsupported_player_explains_input_choices_and_can_launch_in_controller_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fixture.exe");
+        fs::write(&exe, b"older player").unwrap();
+        let layout = Layout { mode: Mode::Universal, ..Default::default() };
+        let mut cmd = Command::new(&exe);
+        let error = virtual_pad::connect(&layout, &mut cmd, &Default::default()).err().unwrap();
+        assert!(error.contains("Reinstall") && error.contains("Project native"));
+        assert!(virtual_pad::connect(&Layout::default(), &mut cmd, &Default::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn camera_trial_distinguishes_the_instrumented_path_from_an_ordinary_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fixture.exe");
+        let layout = Layout { mode: Mode::Universal, schemes_enabled: false, experimental_mouse: false,
+            prefer_mouse_device: false, ..Default::default() };
+        let job = crate::JobHandle::default();
+        job.lock().unwrap().input_trial.options.camera = true;
+        fs::write(&exe, b"PALMVI_TITLE_INPUT_V2").unwrap();
+        let mut cmd = Command::new(&exe);
+        assert!(virtual_pad::connect(&layout, &mut cmd, &job).unwrap().is_none());
+        assert!(job.lock().unwrap().log.preview().contains("baseline"));
+        fs::write(&exe, b"PALMVI_TITLE_INPUT_V2\0PalmVI camera probe: GameInput right stick 0,0").unwrap();
+        let mut cmd = Command::new(&exe);
+        assert!(matches!(virtual_pad::connect(&layout, &mut cmd, &job).unwrap(),
+            Some(virtual_pad::Output::Direct(_))));
+        assert!(cmd.get_envs().any(|(k,v)| k == CAMERA_PROBE && v == Some("1".as_ref())));
+        assert!(cmd.get_envs().any(|(k,v)| k == "PALMVI_MOUSE_DEVICE_GAIN" && v.is_some()));
+        assert!(cmd.get_envs().any(|(k,v)| k == "PALMVI_CAMERA_ACTION_V1" && v.is_none()));
+        job.lock().unwrap().input_trial.options.camera_actions = true;
+        let mut stale = Command::new(&exe);
+        let error = virtual_pad::connect(&layout, &mut stale, &job).err().unwrap();
+        assert!(error.contains("Reinstall") && error.contains("camera host"));
+        fs::write(&exe, b"VICTORY_OMEGA_TRAINER\0VICTORY_GAME_KEYBOARD").unwrap();
+        let mut omega = Command::new(&exe);
+        fs::write(dir.path().join(crate::EXE_NAME), []).unwrap();
+        omega.current_dir(dir.path()).args(["play", crate::EXE_NAME, "--set", "VICTORY_MOUSE_CAPTURE=1", "--", "game argument"]);
+        assert!(virtual_pad::connect(&layout, &mut omega, &job).is_err());
+        let shvi = dir.path().join("shvi");
+        fs::create_dir_all(shvi.join("plugins")).unwrap();
+        fs::write(shvi.join("shvi_core.dll"), []).unwrap();
+        fs::write(shvi.join("plugins/PalmVI-Camera-Action.asi"), []).unwrap();
+        assert!(matches!(virtual_pad::connect(&layout, &mut omega, &job).unwrap(), Some(virtual_pad::Output::Camera(_))));
+        let args: Vec<_> = omega.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["play", crate::EXE_NAME, "--set", "VICTORY_MOUSE_CAPTURE=1",
+            "--set", "VICTORY_OMEGA_TRAINER=1", "--set", "VICTORY_MOUSE_CAPTURE=0", "--set",
+            "VICTORY_GAME_KEYBOARD=0", "--", "game argument"]);
+        fs::write(&exe, b"PALMVI_TITLE_INPUT_V2\0PalmVI camera probe: GameInput right stick 0,0\0PalmVI camera action: gameplay mouse stream ready").unwrap();
+        let mut actions = Command::new(&exe);
+        assert!(matches!(virtual_pad::connect(&layout, &mut actions, &job).unwrap(), Some(virtual_pad::Output::Direct(_))));
+        assert!(actions.get_envs().any(|(k, v)| k == "PALMVI_CAMERA_ACTION_V1" && v.and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))));
+        let scheme_layout = Layout { schemes_enabled: true, ..layout.clone() };
+        assert!(virtual_pad::connect(&scheme_layout, &mut Command::new(&exe), &job)
+            .err().unwrap().contains("camera host"));
+        job.lock().unwrap().input_trial.options.camera = false;
+        let mut cmd = Command::new(&exe);
+        virtual_pad::connect(&layout, &mut cmd, &job).unwrap();
+        assert!(cmd.get_envs().any(|(k,v)| k == CAMERA_PROBE && v.is_none()));
+    }
 
     #[test]
     fn physical_swaps_reach_the_players_report_with_native_stick_motion() {
@@ -334,8 +491,8 @@ fn main() {
         else {
             panic!("expected driver-free input")
         };
-        let pad = vigem_client::XGamepad {
-            buttons: 0x1000.into(),
+        let pad = super::super::pad_channel::PadReport {
+            buttons: 0x1000,
             right_trigger: 255,
             thumb_lx: -23000,
             ..Default::default()
@@ -417,6 +574,12 @@ fn main() {
     fn check_real_gameinput_crate() {
         let root = PathBuf::from(std::env::var_os("PALMVI_INPUT_TEST_CHECKOUT").unwrap());
         let mut adapter = prepare(&root).unwrap().expect("compatible source");
+        if std::env::var_os("PALMVI_TEST_SHARED_MOUSE").is_some() {
+            adapter.remove_direct().unwrap();
+            let input = fs::read_to_string(root.join("crates/victory-hle/src/modules/gameinput.rs")).unwrap();
+            for marker in [MOUSE_TRIAL, "super::palmvi_mouse_trial::delta(", "palmvi_mouse_trial::consumed(",
+                           "if palmvi_mouse_trial::active()"] { assert!(input.contains(marker), "{marker}"); }
+        }
         let mut command = if let Some(deps) = std::env::var_os("PALMVI_INPUT_TEST_DEPENDENCIES") {
             let deps = PathBuf::from(deps);
             let mut rustc = Command::new("rustc");

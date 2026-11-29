@@ -46,6 +46,60 @@ pub(super) struct RawMouse {
     window: HWND,
     previous: Option<RAWINPUTDEVICE>,
     fine_timer: bool,
+    last_absolute: Option<(usize, bool, [i32; 2])>,
+    pointer_motion: PointerMotion,
+}
+
+#[derive(Default)]
+struct PointerMotion {
+    position: Option<[i32; 2]>,
+    pending: [i32; 2],
+    since: Option<std::time::Instant>,
+    last_raw: Option<std::time::Instant>,
+}
+impl PointerMotion {
+    fn update(&mut self, pos: Option<[i32; 2]>, raw: [i32; 2], now: std::time::Instant) -> ([i32; 2], bool) {
+        let previous = self.position;
+        self.position = pos;
+        let grace = std::time::Duration::from_millis(40);
+        if raw != [0, 0] {
+            self.last_raw = Some(now);
+            self.pending = [0, 0];
+            self.since = None;
+            return (raw, false);
+        }
+        if self.last_raw.is_some_and(|t| now.duration_since(t) < grace) {
+            return ([0, 0], false);
+        }
+        if let (Some(from), Some(to)) = (previous, pos) {
+            if from != to {
+                self.since.get_or_insert(now);
+                for axis in 0..2 { self.pending[axis] += to[axis] - from[axis]; }
+            }
+        }
+        // Raw packets and cursor updates may arrive on adjacent polls. Prefer
+        // raw input and count a cursor-only movement once after this short grace period.
+        if self.since.is_some_and(|t| now.duration_since(t) >= grace) {
+            return (std::mem::take(&mut self.pending), true);
+        }
+        ([0, 0], false)
+    }
+}
+
+#[test]
+fn remote_cursor_motion_is_relative_and_not_counted_twice() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut pointer = PointerMotion::default();
+    let mut poll = |ms, x, raw| pointer.update(Some([x, 50]), [raw, 0], start + Duration::from_millis(ms)).0[0];
+    assert_eq!(poll(0, 100, 0), 0);
+    assert_eq!(poll(4, 112, 0), 0);
+    assert_eq!(poll(44, 118, 0), 18);
+    assert_eq!(poll(48, 128, 10), 10);
+    assert_eq!(poll(52, 130, 0), 0);
+    assert_eq!(poll(100, 138, 0), 0);
+    assert_eq!(poll(104, 138, 8), 8);
+    assert_eq!(poll(150, 138, 0), 0);
 }
 
 impl RawMouse {
@@ -82,12 +136,15 @@ impl RawMouse {
         Ok(Self {
             window,
             previous,
+            last_absolute: None,
+            pointer_motion: PointerMotion::default(),
             fine_timer: unsafe { timeBeginPeriod(1) } == 0,
         })
     }
 
-    pub(super) fn delta(&self) -> ([i32; 2], i32) {
+    pub(super) fn delta(&mut self, camera: bool) -> ([i32; 2], i32, &'static str) {
         let mut total = [0_i32; 2];
+        let mut absolute = [0_i32; 2];
         let mut wheel = 0_i32;
         let mut msg: MSG = unsafe { zeroed() };
         while unsafe { PeekMessageW(&mut msg, self.window, WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
@@ -114,13 +171,30 @@ impl RawMouse {
                 if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
                     total[0] = total[0].saturating_add(mouse.lLastX);
                     total[1] = total[1].saturating_add(mouse.lLastY);
+                } else if camera {
+                    let desktop = mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0;
+                    let w = unsafe { GetSystemMetrics(if desktop { SM_CXVIRTUALSCREEN } else { SM_CXSCREEN }) };
+                    let h = unsafe { GetSystemMetrics(if desktop { SM_CYVIRTUALSCREEN } else { SM_CYSCREEN }) };
+                    let pixel = |coord: i32, span: i32| (i64::from(coord.clamp(0, 65535)) * i64::from((span - 1).max(0)) / 65535) as i32;
+                    let pos = [pixel(mouse.lLastX, w), pixel(mouse.lLastY, h)];
+                    let device = packet.header.hDevice as usize;
+                    if let Some((old_device, old_desktop, from)) = self.last_absolute.replace((device, desktop, pos)) {
+                        if old_device == device && old_desktop == desktop {
+                            for axis in 0..2 { absolute[axis] += pos[axis] - from[axis]; }
+                        }
+                    }
                 }
             }
             unsafe {
                 DispatchMessageW(&msg);
             }
         }
-        (total, wheel)
+        if !camera { return (total, wheel, "relative raw"); }
+        let relative = total != [0, 0];
+        let mut point = POINT { x: 0, y: 0 };
+        let pos = (unsafe { GetCursorPos(&mut point) } != 0).then_some([point.x, point.y]);
+        let (motion, cursor) = self.pointer_motion.update(pos, if relative { total } else { absolute }, std::time::Instant::now());
+        (motion, wheel, if cursor { "desktop pointer" } else if relative { "relative raw" } else { "absolute raw" })
     }
 }
 
@@ -152,9 +226,25 @@ pub(super) struct CursorLock {
     hwnd: HWND,
     locked: RECT,
     previous: RECT,
+    last_cursor_update: Option<std::time::Instant>,
 }
 
 impl CursorLock {
+    // A short lease lets the player's window thread hide its own cursor. If the
+    // launcher exits unexpectedly the next ordinary cursor update shows it again.
+    const CAMERA_CURSOR: windows_sys::core::PCWSTR = windows_sys::w!("PalmVI.CameraCursor.V1");
+    pub(super) fn refresh_camera_cursor(&mut self, now: std::time::Instant) {
+        if self.last_cursor_update.is_some_and(|last| now.duration_since(last).as_millis() < 100) { return; }
+        unsafe {
+            let stamp = windows_sys::Win32::System::SystemInformation::GetTickCount().max(1);
+            if SetPropW(self.hwnd, Self::CAMERA_CURSOR, stamp as usize as _) != 0 {
+                if self.last_cursor_update.is_none() {
+                    PostMessageW(self.hwnd, WM_SETCURSOR, self.hwnd as usize, HTCLIENT as isize);
+                }
+                self.last_cursor_update = Some(now);
+            }
+        }
+    }
     pub(super) fn over_client(hwnd: HWND) -> bool {
         unsafe {
             let mut point: POINT = zeroed();
@@ -168,7 +258,7 @@ impl CursorLock {
                 && point.y < rect.bottom
         }
     }
-    pub(super) fn acquire(hwnd: HWND) -> Option<Self> {
+    pub(super) fn acquire(hwnd: HWND, camera: bool) -> Option<Self> {
         unsafe {
             let mut client: RECT = zeroed();
             let mut previous: RECT = zeroed();
@@ -188,12 +278,19 @@ impl CursorLock {
             }
             let x = point.x.clamp(previous.left, previous.right - 1);
             let y = point.y.clamp(previous.top, previous.bottom - 1);
-            let locked = RECT {
+            let locked = if camera {
+                let mut origin = POINT { x: 0, y: 0 };
+                if ClientToScreen(hwnd, &mut origin) == 0 { return None; }
+                let rect = RECT { left: origin.x.max(previous.left), top: origin.y.max(previous.top),
+                    right: (origin.x + client.right).min(previous.right), bottom: (origin.y + client.bottom).min(previous.bottom) };
+                if rect.right <= rect.left || rect.bottom <= rect.top { return None; }
+                rect
+            } else { RECT {
                 left: x,
                 top: y,
                 right: x + 1,
                 bottom: y + 1,
-            };
+            } };
             if ClipCursor(&locked) == 0 {
                 return None;
             }
@@ -201,6 +298,7 @@ impl CursorLock {
                 hwnd,
                 locked,
                 previous,
+                last_cursor_update: None,
             })
         }
     }
@@ -209,6 +307,12 @@ impl CursorLock {
 impl Drop for CursorLock {
     fn drop(&mut self) {
         unsafe {
+            if self.last_cursor_update.is_some() {
+                RemovePropW(self.hwnd, Self::CAMERA_CURSOR);
+                if GetForegroundWindow() == self.hwnd {
+                    PostMessageW(self.hwnd, WM_SETCURSOR, self.hwnd as usize, HTCLIENT as isize);
+                }
+            }
             let mut now: RECT = zeroed();
             if GetClipCursor(&mut now) != 0
                 && (now.left, now.top, now.right, now.bottom)

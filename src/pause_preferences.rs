@@ -380,6 +380,27 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn prepare_copy(data: &Path, slot: Slot) -> io::Result<Self> {
+        let container = data.join(CONTAINER);
+        checked_path(data, &container)?;
+        let before = if let Some(preset) = read_snapshot(data, &slot.path(data))? {
+            write_version(data, data, &preset)?;
+            Some(preset)
+        } else {
+            newest(&container)?
+                .map(|n| Snapshot::from_version(&container.join(format!("v{n}"))))
+                .transpose()?
+        };
+        Ok(Self {
+            project: data.into(),
+            container,
+            slot,
+            before,
+            seed_after_first_save: None,
+            _parked: None,
+        })
+    }
+
     pub fn prepare(workspace: &Path, project: &Path, data: &Path, slot: Slot) -> io::Result<Self> {
         let container = data.join(CONTAINER);
         checked_path(project, &container)?;
@@ -482,6 +503,21 @@ impl Session {
         save_snapshot(&self.project, &self.slot.path(&self.project), &after)?;
         Ok(true)
     }
+}
+
+pub fn copy_presets(selected: &Path, project: &Path, destination: &Path) -> io::Result<()> {
+    for slot in [Slot::Controller, Slot::MouseKeyboard] {
+        let local = read_snapshot(selected, &slot.path(selected))?;
+        let preset = match local {
+            Some(local) => Some(local),
+            None if selected != project => read_snapshot(project, &slot.path(project))?,
+            None => None,
+        };
+        if let Some(preset) = preset {
+            save_snapshot(destination, &slot.path(destination), &preset)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -664,6 +700,32 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_pause_preferences_save_only_to_the_save_copy() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let copy = target.join("profiles/1");
+        let slot = Slot::MouseKeyboard;
+        save_snapshot(&source, &slot.path(&source), &fixture(root.path(), b"source controls")?)?;
+        let pad = Slot::Controller;
+        save_snapshot(&source, &pad.path(&source), &fixture(root.path(), b"source pad")?)?;
+        fs::create_dir_all(&copy)?;
+        copy_presets(&source, &source, &copy)?;
+        let _ = Session::prepare_copy(&copy, pad)?;
+        assert_eq!(fs::read(current(&copy)?.join("0"))?, b"ASAVsource pad");
+        let session = Session::prepare_copy(&copy, slot)?;
+        assert_eq!(fs::read(current(&copy)?.join("0"))?, b"ASAVsource controls");
+        fs::write(current(&copy)?.join("0"), b"ASAVedited controls")?;
+        assert!(session.finish()?);
+        assert!(available(&copy, slot));
+        assert!(!available(&target, slot));
+        let _ = Session::prepare_copy(&copy, slot)?;
+        assert_eq!(fs::read(current(&copy)?.join("0"))?, b"ASAVedited controls");
+        assert_eq!(read_snapshot(&source, &slot.path(&source))?.unwrap().blobs[0], b"ASAVsource controls");
+        Ok(())
+    }
+
+    #[test]
     fn fresh_controller_session_starts_clean_and_cancel_keeps_mouse_settings() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let ws = tmp.path();
@@ -780,18 +842,21 @@ mod tests {
         let fresh = ws.join("data/fresh");
         let first = Session::prepare(ws, &fresh, &fresh, Slot::MouseKeyboard)?;
         write_version(&fresh, &fresh, &base)?;
+        // The local baseline can already contain edits to stock settings.
+        let fresh_derived = tuning.apply(&base, true).unwrap();
         assert!(first.finish()?);
         let _ = Session::prepare(ws, &fresh, &fresh, Slot::MouseKeyboard)?;
-        assert!(Snapshot::from_version(&current(&fresh)?)? == derived);
+        assert!(Snapshot::from_version(&current(&fresh)?)? == fresh_derived);
         promote(ws, &fresh, Slot::MouseKeyboard)?;
         let saved = fs::read(Slot::MouseKeyboard.path(ws))?;
         let saved: serde_json::Value = serde_json::from_slice(&saved)?;
-        assert_eq!(saved.as_object().unwrap().len(), 1);
+        assert_eq!(saved.as_object().unwrap().len(), 2);
         assert_eq!(saved["tuning_v1"].as_array().unwrap().len(), 9);
+        assert_eq!(saved["additional_v2"].as_array().unwrap().len(), 12);
         let next = ws.join("data/next");
         write_version(&next, &next, &base)?;
         let _ = Session::prepare(ws, &next, &next, Slot::MouseKeyboard)?;
-        assert!(Snapshot::from_version(&current(&next)?)? == derived);
+        assert!(Snapshot::from_version(&current(&next)?)? == fresh_derived);
         Ok(())
     }
 }

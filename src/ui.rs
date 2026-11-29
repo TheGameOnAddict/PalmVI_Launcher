@@ -234,6 +234,28 @@ fn short_stage(stage: &str) -> &'static str {
     }
 }
 
+fn shader_count(ui: &Ui, cache: std::path::PathBuf) -> Option<usize> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let id = ui.make_persistent_id(("shader-count", &cache));
+    let now = ui.input(|input| input.time);
+    let stored = ui.data(|data| data.get_temp::<(f64, Arc<AtomicUsize>)>(id));
+    let current = stored.as_ref().and_then(|(_, value)| {
+        let count = value.load(Ordering::Relaxed);
+        (count != usize::MAX).then_some(count)
+    });
+    if stored.as_ref().is_none_or(|(last, _)| current.is_some() && now - *last > 10.0) {
+        let result = Arc::new(AtomicUsize::new(usize::MAX));
+        ui.data_mut(|data| data.insert_temp(id, (now, Arc::clone(&result))));
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            result.store(crate::shader_history::cached_count(&cache), Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(10));
+    current
+}
+
 fn installed_for_actions(p: &Project, state: Option<&RepoState>) -> bool {
     state.is_some_and(|s| s.installed)
         || (state.is_none_or(|s| s.checking.is_some())
@@ -412,6 +434,7 @@ impl App {
         let rust = installed.then(|| rust_install(&p.repo)).flatten();
         let victory = !p.runs_standalone();
         let runnable = !victory && (p.archive_exe.is_some() || rust.is_some_and(|install| install.executable.is_some()));
+        let can_warm = installed && victory && p.local_exe.as_ref().is_none_or(|exe| crate::build_zip::is_victory(std::path::Path::new(exe)));
         let tools = self.tools.clone();
         let tools_ok = tools.as_ref().is_some_and(|t| t.ready());
         let url = p.web_url();
@@ -420,9 +443,33 @@ impl App {
 
         let width = ui.available_width();
         let heading = if width < 695.0 { 30.0 } else { 46.0 };
-        let controls_width = 314.0_f32.min(width);
+        let controls_width = 350.0_f32.min(width * 0.57);
         let title_width = (width - controls_width - ui.spacing().item_spacing.x).max(0.0);
         ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(controls_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(controls_width);
+                let label=if this_job{short_stage(&stage)}else if installed{if victory||runnable{"Play project"}else{"Built"}}else{"Install project"};
+                let enabled=!running && if installed{runnable||(victory&&self.files_ok())}else{p.is_git()&&tools_ok};
+                if theme::button_ex(ui,Look::Primary,Size::Hero,Some(if installed{glyph::PLAY}else{glyph::DOWNLOAD}),label,enabled,this_job).clicked(){
+                    if installed{self.request_play(ctx,p);}else{self.start(ctx,p.clone(),Kind::Install);}
+                }
+                self.profile_stat_cards(ui, p, can_warm);
+                ui.horizontal_wrapped(|ui| {
+                    if p.is_git()&&installed{
+                        let (label,look)=project_check_button(ctx,st.feedback,self.update_for(p).is_some(),now);
+                        let look = if look == Look::Ghost { Look::Secondary } else { look };
+                        if theme::small(ui,look,Some(glyph::SYNC),label,st.checking.is_none()&&!this_job).clicked(){self.check_repo(ctx,p,true);}
+                    }
+                    if can_warm {
+                        if theme::small(ui, Look::Secondary, Some(glyph::WARM), "Warm shaders", !running && self.files_ok()).clicked() {
+                            self.start(ctx, p.clone(), Kind::Warm);
+                        }
+                    }
+                });
+                if can_warm {
+                    self.shader_pass_status(ui, p, &st);
+                }
+            });
             ui.allocate_ui_with_layout(vec2(title_width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(title_width);
                 theme::caps(ui,source,10.5,theme::muted());
@@ -436,32 +483,12 @@ impl App {
                         if let Some(when)=a.last_run.and_then(crate::build_activity::local_time){ui.label(RichText::new(format!("Last run {when}")).small().color(theme::muted()));}
                     }
                 });
-                if installed && victory && p.local_exe.as_ref().is_none_or(|exe| crate::build_zip::is_victory(std::path::Path::new(exe))) {
-                    if theme::small(ui, Look::Secondary, Some(glyph::WARM), "Warm shaders", !running && self.files_ok())
-                        .on_hover_text("Run this project's shader warm-up").clicked() {
-                        self.start(ctx, p.clone(), Kind::Warm);
-                    }
-                } else if !installed && self.can_remove_repo(p)
+                if !installed && self.can_remove_repo(p)
                     && theme::small(ui, Look::Danger, Some(glyph::DELETE), "Remove repo", true).clicked() {
                     self.request_repo_removal(p, false, ctx);
                 }
-            });
-            ui.allocate_ui_with_layout(vec2(controls_width, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(controls_width);
-                ui.allocate_ui_with_layout(vec2(controls_width, 0.0), Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                    let label=if this_job{short_stage(&stage)}else if installed{if victory||runnable{"Play project"}else{"Built"}}else{"Install project"};
-                    let enabled=!running && if installed{runnable||(victory&&self.files_ok())}else{p.is_git()&&tools_ok};
-                    if theme::button_ex(ui,Look::Primary,Size::Normal,Some(if installed{glyph::PLAY}else{glyph::DOWNLOAD}),label,enabled,this_job).clicked(){
-                        if installed{self.request_play(ctx,p);}else{self.start(ctx,p.clone(),Kind::Install);}
-                    }
-                    if p.is_git()&&installed{
-                        let (label,look)=project_check_button(ctx,st.feedback,self.update_for(p).is_some(),now);
-                        let look = if look == Look::Ghost { Look::Secondary } else { look };
-                        if theme::button_ex(ui,look,Size::Normal,Some(glyph::SYNC),label,st.checking.is_none()&&!this_job,false).clicked(){self.check_repo(ctx,p,true);}
-                    }
-                });
                 if !private {
-                    ui.allocate_ui_with_layout(vec2(controls_width, 28.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(title_width.min(320.0), 28.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let folder = p.local_exe.as_deref().and_then(|e| std::path::Path::new(e).parent())
                             .map_or_else(|| crate::repo_dir(&p.repo), std::path::Path::to_path_buf);
@@ -490,7 +517,6 @@ impl App {
                         }
                     });
                 }
-                self.profile_stat_cards(ui, p);
             });
         });
         if installed&&victory&&!self.files_ok(){if ui.button("Choose game files to play").clicked(){self.pick_game_folder();}}
@@ -499,7 +525,46 @@ impl App {
         else if installed&&!victory&&!runnable{note(ui,"This Rust workspace has no runnable binary.");}
     }
 
-    fn profile_stat_cards(&mut self, ui: &mut Ui, p: &Project) {
+    fn shader_pass_status(&self, ui: &mut Ui, p: &Project, state: &RepoState) {
+        use crate::shader_history::Outcome;
+        let job = self.project_jobs.get(&p.repo).map(|j| j.lock().unwrap());
+        let active = job.as_ref().filter(|j| j.running && j.stage.starts_with("Warming up"));
+        let custom = self.saved.project_launch.get(&project_key(&p.repo)).and_then(|settings| settings.shader_cache.as_ref());
+        let managed = workspace().join("cache").join(crate::slug(&p.repo));
+        let cache = custom.unwrap_or(&managed);
+        let last = job.as_ref().filter(|j| j.running).and_then(|j| j.last_warm.as_ref()).map(|pass| (pass, false))
+            .or_else(|| state.last_warm.as_ref().map(|(pass, previous)| (pass, *previous)))
+            .filter(|(pass, _)| pass.cache_root.as_ref().map_or(custom.is_none(), |root| root == cache));
+        let (label, color, tip) = if let Some(j) = active {
+            ("In progress", theme::pink(), j.stage.clone())
+        } else if let Some((pass, previous)) = last {
+            let (label, color) = if previous {
+                ("Previous build", theme::warn())
+            } else {
+                match pass.outcome {
+                    Outcome::Complete => ("Completed", theme::good()),
+                    Outcome::Partial => ("Completed with skips", theme::warn()),
+                    Outcome::Failed => ("Failed", theme::bad()),
+                    Outcome::Stopped => ("Stopped", theme::muted()),
+                }
+            };
+            let when = crate::build_activity::local_time(pass.time).unwrap_or_default();
+            let mut tip = format!("Last pass {when}\n{}", pass.summary);
+            if previous { tip.push_str("\nRun Warm shaders to check this build."); }
+            (label, color, tip)
+        } else if custom.is_none() && state.shader_cache_seen {
+            ("Cache present", theme::lilac(), "Shader cache entries are present on disk. PalmVI has no recorded warm-up result for this project.".into())
+        } else {
+            ("No pass recorded", theme::muted(), "Use Warm shaders to record a result for this project.".into())
+        };
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            theme::dot(ui, color);
+            ui.label(RichText::new(label).font(theme::strong(12.0)).color(color));
+        }).response.on_hover_text(tip);
+    }
+
+    fn profile_stat_cards(&mut self, ui: &mut Ui, p: &Project, show_shaders: bool) {
         let key = project_key(&p.repo);
         let stats = self.saved.play_stats.profile(&key);
         let avg = measured_averages(&self.saved).get(&key).copied();
@@ -508,7 +573,8 @@ impl App {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
-            let card_width = (ui.available_width() - gap) / 2.0;
+            let cards = if show_shaders { 3.0 } else { 2.0 };
+            let card_width = (ui.available_width() - gap * (cards - 1.0)) / cards;
             let card = profile_stat_card(ui, card_width, if self.saved.gameplay_samples_only {"GAMEPLAY FPS"} else {"AVERAGE FPS"}, &fps, true);
             let popup = ui.make_persistent_id(("fps-options", &key));
             if card.clicked() { ui.memory_mut(|m| m.toggle_popup(popup)); }
@@ -530,6 +596,13 @@ impl App {
                 }
             });
             profile_stat_card(ui, card_width, "PLAYTIME", playtime, false);
+            if show_shaders {
+                let cache = self.saved.project_launch.get(&key).and_then(|settings| settings.shader_cache.clone())
+                    .unwrap_or_else(|| workspace().join("cache").join(crate::slug(&p.repo)));
+                let count = shader_count(ui, cache).map_or_else(|| "—".to_owned(), |count| count.to_string());
+                profile_stat_card(ui, card_width, "SHADERS CACHED", &count, false)
+                    .on_hover_text("Cached shader files on disk. Pipeline records are counted separately by the player.");
+            }
         });
         if let Some(stats) = stats.as_ref().filter(|s| s.playing) {
             let live = if let Some(w) = stats.window {
@@ -590,6 +663,30 @@ impl App {
             ui.add_space(8.0);
         }
         let uses_shaders = installed && !p.runs_standalone();
+        if !p.runs_standalone() && self.screenshot_projects.is_none() {
+            let key = project_key(&p.repo);
+            let override_path = self.saved.project_launch.get(&key).and_then(|profile| profile.shader_cache.clone());
+            theme::card(ui, 14.0, |ui| {
+                ui.strong("Shader cache folder");
+                note(ui, "Play and shader warm-up both use this folder. Choose the cache folder that contains shaders, or select the shaders folder itself.");
+                if let Some(path) = &override_path { note(ui, &path.display().to_string()); }
+                else { note(ui, "Using PalmVI’s project cache"); }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!running, egui::Button::new("Choose shader cache folder")).clicked() {
+                        if let Some(mut path) = rfd::FileDialog::new().pick_folder() {
+                            if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("shaders")) {
+                                if let Some(parent) = path.parent() { path = parent.to_owned(); }
+                            }
+                            self.saved.project_launch.entry(key.clone()).or_default().shader_cache = Some(path);
+                        }
+                    }
+                    if override_path.is_some() && ui.add_enabled(!running, egui::Button::new("Use project cache")).clicked() {
+                        self.saved.project_launch.entry(key).or_default().shader_cache = None;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
         let root = workspace();
         let has_old_shaders = !installed && root.join("cache").join(crate::slug(&p.repo)).join("shaders").is_dir();
         let clear = ui.make_persistent_id(("clear-project-shaders", root, &p.repo));
@@ -699,25 +796,46 @@ impl App {
     fn profile_tabs(&mut self, ui: &mut Ui, ctx: &egui::Context, project: &Project) -> usize {
         let id=egui::Id::new(profile_tab_key(&project.repo));
         let mut tab=ctx.data(|d|d.get_temp::<usize>(id)).unwrap_or(0);
-        let tabs = [(0,"Overview"), (1,"Graphics"), (6,"Controls"), (2,"Launch settings"), (3,"Live logs"), (4,"Notes"), (5,"Installation")]
-            .into_iter().filter(|(i,_)| *i != 1 || !project.runs_standalone())
-            .map(|(i,s)| (i,s.to_owned())).collect::<Vec<_>>();
-        if let Some(next)=studio::widgets::tab_row(ui,&tabs,tab){tab=next;self.switch_tab(ctx,&project.repo,tab);}
+        let settings = ctx.data(|d| d.get_temp::<usize>(id.with("settings"))).unwrap_or(2);
+        let settings = if settings == 1 && project.runs_standalone() { 2 } else { settings };
+        let group = if matches!(tab, 1|2|6) { settings } else { tab };
+        let tabs = [(0,"Overview"), (settings,"Project settings"), (3,"Live logs"), (5,"Installation")]
+            .map(|(i,s)| (i,s.to_owned()));
+        if let Some(next)=studio::widgets::tab_row(ui,&tabs,group){tab=next;self.switch_tab(ctx,&project.repo,tab);}
         tab
     }
 
     fn profile_tab_content(&mut self, ui: &mut Ui, ctx: &egui::Context, project: &Project, tab: usize) {
+        let mut tab = tab;
+        if matches!(tab, 1|2|6) && self.screenshot_projects.is_none() {
+            let sections = [(2,"Launch settings"), (1,"Graphics"), (6,"Controls")];
+            let visible: Vec<_> = sections.into_iter().filter(|(i,_)| *i != 1 || !project.runs_standalone()).collect();
+            let labels: Vec<_> = visible.iter().map(|&(_, label)| label).collect();
+            let selected = visible.iter().position(|&(id,_)| id == tab);
+            if let Some(index) = theme::segmented(ui, "project-settings-sections", &labels, selected, None) {
+                tab = visible[index].0;
+                self.switch_tab(ctx, &project.repo, tab);
+            }
+            ui.add_space(7.0);
+        }
         match tab {
-            1|2|3|4|6 if self.screenshot_projects.is_some()=>note(ui,"Hidden in sharing mode."),
+            1|2|3|6 if self.screenshot_projects.is_some()=>note(ui,"Hidden in sharing mode."),
             6=>self.input_profile(ui,project),
             1=>theme::card(ui,18.0,|ui|self.project_graphics_menu(ui,project)),
             2=>self.project_launch_card(ui,project),
             3=>theme::card(ui,18.0,|ui|self.activity(ui,&project.repo)),
-            4=>self.project_notes(ui,project),
             5=>theme::card(ui,18.0,|ui|self.installation(ui,ctx,project)),
             _=>{
                 self.quick_cards(ui,project);
-                if self.screenshot_projects.is_none(){ui.add_space(8.0);theme::card(ui,16.0,|ui|self.activity(ui,&project.repo));}
+                if self.screenshot_projects.is_none(){
+                    ui.add_space(8.0);
+                    theme::card(ui, 12.0, |ui| {
+                        egui::CollapsingHeader::new("Profile notes").id_salt(("notes", &project.repo))
+                            .show(ui, |ui| self.project_notes(ui, project));
+                    });
+                    ui.add_space(8.0);
+                    theme::card(ui,16.0,|ui|self.activity(ui,&project.repo));
+                }
             }
         }
         let key = project_key(&project.repo);
@@ -782,13 +900,11 @@ impl App {
 
     fn project_notes(&mut self, ui: &mut Ui, project: &Project) {
         let launch = self.saved.project_launch.entry(project_key(&project.repo)).or_default();
-        section(ui, "Profile notes", None, "Saved locally for this project.", |ui| {
-            ui.add(egui::TextEdit::multiline(&mut launch.notes)
+        ui.add(egui::TextEdit::multiline(&mut launch.notes)
                 .hint_text("Record performance, glitches, or settings to try…")
                 .desired_rows(7)
                 .desired_width((ui.available_width() - 28.0).max(0.0))
                 .margin(Margin::symmetric(14.0, 10.0)));
-        });
     }
 
     /// What the launcher is doing, and its log.
@@ -1160,7 +1276,6 @@ impl App {
                 ui.label(include_str!("../NOTICE"));
                 for (label, text) in [
                     ("GNU General Public License", include_str!("../LICENSE")),
-                    ("Virtual controller client license", include_str!("../docs/vigem-client-license.txt")),
                     ("Big Shoulders Display font license", include_str!("../fonts/OFL-BigShouldersDisplay.txt")),
                     ("Josefin Sans font license", include_str!("../fonts/OFL-JosefinSans.txt")),
                 ] {
@@ -1185,11 +1300,24 @@ impl App {
     }
 
     fn prepare_save_picker(&mut self,project:Project,settings_only:bool){
-        let mut picker=SavePicker::new(project);
+        let mut picker=self.project_save_picker(project);
         if let Some((_,choice))=self.saved.save_choices.get(&project_key(&picker.project.repo)){picker.select(choice);}
         picker.settings_only=settings_only;self.save_picker=Some(picker);
     }
     fn open_save_settings(&mut self,project:Project){self.prepare_save_picker(project,true);}
+
+    fn project_save_picker(&self, project: Project) -> SavePicker {
+        let (args, switches) = self.saved.launch_overrides(&project.repo);
+        let from_args = args.iter().take_while(|arg| arg.as_str() != "--");
+        let overrides = switches.lines().chain(from_args.map(|arg| arg.strip_prefix("--set=").unwrap_or(arg)));
+        let roots = overrides.filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let value = value.trim().trim_matches('"');
+            (key.trim().eq_ignore_ascii_case("VICTORY_DATA_DIR") && !value.is_empty())
+                .then(|| crate::project_script_root(&project).join(value))
+        }).collect();
+        SavePicker::with_roots(project, roots)
+    }
 
     /// The open dialog, if any: add a repo, uninstall, or move the install folder.
     fn dialogs(&mut self, ctx: &egui::Context) {

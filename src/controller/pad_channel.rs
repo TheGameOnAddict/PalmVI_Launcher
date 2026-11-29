@@ -3,7 +3,17 @@ use std::{
     ptr::null,
     sync::atomic::{AtomicU32, Ordering::SeqCst},
 };
-use vigem_client::XGamepad;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PadReport {
+    pub(super) buttons: u16,
+    pub(super) left_trigger: u8,
+    pub(super) right_trigger: u8,
+    pub(super) thumb_lx: i16,
+    pub(super) thumb_ly: i16,
+    pub(super) thumb_rx: i16,
+    pub(super) thumb_ry: i16,
+}
+
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE},
     System::{Memory::*, SystemInformation::GetTickCount},
@@ -51,13 +61,13 @@ impl Channel {
             Ok(Self { name, handle, view })
         }
     }
-    pub(super) fn update(&self, pad: &XGamepad, motion: Option<([i32; 2], &super::Layout)>) {
+    pub(super) fn update(&self, pad: &PadReport, motion: Option<([i32; 2], &super::Layout)>) {
         let words = unsafe { &*self.view.Value.cast::<[AtomicU32; 10]>() };
         let axes = |x: i16, y: i16| u32::from(x as u16) | (u32::from(y as u16) << 16);
         words[0].fetch_add(1, SeqCst);
         words[1].store(unsafe { GetTickCount() }, SeqCst);
         words[2].store(
-            u32::from(pad.buttons.raw)
+            u32::from(pad.buttons)
                 | (u32::from(pad.left_trigger) << 16)
                 | (u32::from(pad.right_trigger) << 24),
             SeqCst,
@@ -86,7 +96,7 @@ impl Channel {
 }
 impl Drop for Channel {
     fn drop(&mut self) {
-        self.update(&XGamepad::default(), None);
+        self.update(&PadReport::default(), None);
         unsafe {
             UnmapViewOfFile(self.view);
             CloseHandle(self.handle);

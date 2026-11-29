@@ -30,6 +30,7 @@ pub(super) enum Action {
 pub(crate) struct SavePicker {
     pub(crate) project: Project,
     pub(super) settings_only:bool,
+    pub(super) managing: bool,
     tab: Tab,
     selected: usize,
     this_build: Vec<SaveOption>,
@@ -41,6 +42,7 @@ pub(crate) struct SavePicker {
     error: Option<String>,
     transfer_status: Option<Result<String, String>>,
     pending_delete: Option<(String, PathBuf)>,
+    extra_roots: Vec<PathBuf>,
 }
 
 impl SaveOption {
@@ -64,13 +66,18 @@ impl SaveOption {
 }
 
 impl SavePicker {
-    pub(crate) fn new(project: Project) -> Self {
+    pub(super) fn manage(&mut self) {
+        self.managing = true;
+        self.this_build.retain(|option| option.favorite_source.is_some());
+        self.selected = 0;
+    }
+    pub(super) fn with_roots(project: Project, extra_roots: Vec<PathBuf>) -> Self {
         let ws = workspace();
         let data = ws.join("data");
         let project_data = data.join(slug(&project.repo));
         let checkpoint_root = ws.join("checkpoints");
         let current = saves::save_folder(&project_data);
-        let selected = usize::from(current.is_none());
+        let mut selected = usize::from(current.is_none());
         let mut this_build = vec![
             SaveOption {
                 title: "Continue".into(),
@@ -92,6 +99,17 @@ impl SavePicker {
                     SaveOption::copy(name, "Starts from a copy of an earlier save.", path)
                 }),
         );
+        let mut roots = vec![crate::project_script_root(&project), crate::repo_dir(&project.repo)];
+        if let Some(parent) = crate::project_exe(&project).ok().and_then(|path| path.parent().map(std::path::Path::to_owned)) {
+            roots.push(parent);
+        }
+        roots.extend(extra_roots.iter().cloned());
+        let known: std::collections::BTreeSet<_> = this_build.iter().filter_map(|s| s.favorite_source.as_ref()?.canonicalize().ok()).collect();
+        let local = saves::discover_external(roots);
+        for (index, path) in local.iter().filter(|path| !known.contains(*path)).enumerate() {
+            if index == 0 && selected == 1 { selected = this_build.len(); }
+            this_build.push(SaveOption::copy(format!("Found in build {}", index + 1), "Copies an existing save from this build’s files.", path.clone()));
+        }
         let mut other_builds = Vec::new();
         for entry in fs::read_dir(&data).into_iter().flatten().flatten() {
             if entry.path() != project_data {
@@ -99,13 +117,21 @@ impl SavePicker {
                     let name = entry.file_name().to_string_lossy().replacen('_', "/", 1);
                     other_builds.push(SaveOption::copy(
                         name,
-                        "Copies this build’s active save.",
+                        "Copies this build’s active save and in-game settings.",
                         path,
                     ));
                 }
             }
         }
         other_builds.sort_by(|a, b| a.title.cmp(&b.title));
+        if let Some(home) = std::env::var_os("LOCALAPPDATA") {
+            let direct = PathBuf::from(home).join("victory").join("data");
+            for (index, path) in saves::discover_external([direct]).into_iter().enumerate() {
+                if !known.contains(&path) && !local.contains(&path) {
+                    other_builds.push(SaveOption::copy(format!("Shared VIctory save {}", index + 1), "Found in VIctory’s default folder for direct launches.", path));
+                }
+            }
+        }
         let mut favorites = Vec::new();
         for entry in fs::read_dir(&checkpoint_root)
             .into_iter()
@@ -126,6 +152,8 @@ impl SavePicker {
         Self {
             project,
             settings_only:false,
+            managing: false,
+            extra_roots,
             tab: Tab::ThisBuild,
             selected,
             this_build,
@@ -160,7 +188,10 @@ impl SavePicker {
         can_play: bool,
         screenshot_name: Option<&str>,
     ) -> (Action, bool) {
-        theme::modal(ctx, "save-picker", opened_at, 540.0, |ui| {
+        theme::modal(ctx, "save-picker", opened_at, 540.0, |ui| self.contents(ui, ctx, can_play, screenshot_name))
+    }
+
+    pub(super) fn contents(&mut self, ui: &mut Ui, ctx: &egui::Context, can_play: bool, screenshot_name: Option<&str>) -> Action {
             let screenshot = screenshot_name.is_some();
             theme::caps(
                 ui,
@@ -168,7 +199,7 @@ impl SavePicker {
                 11.5,
                 theme::lilac(),
             );
-            theme::title(ui, "Choose a save", 30.0, 540.0);
+            if !self.managing { theme::title(ui, "Choose a save", 30.0, 540.0); }
             if let Some((name, path)) = &self.pending_delete {
                 wrapped(
                     ui,
@@ -190,8 +221,10 @@ impl SavePicker {
                         Ok(_) => {
                             let tab = self.tab;
                             let settings=self.settings_only;
-                            *self = Self::new(self.project.clone());
+                            let managing = self.managing;
+                            *self = Self::with_roots(self.project.clone(), self.extra_roots.clone());
                             self.settings_only=settings;
+                            if managing { self.manage(); }
                             self.tab = tab;
                             self.transfer_status = Some(Ok("Save moved to deleted-saves.".into()));
                         }
@@ -206,7 +239,7 @@ impl SavePicker {
                 }
                 return Action::Keep;
             }
-            note(ui, "Choose where to start. Fresh games and copied saves keep your earlier progress available.");
+            if !self.managing { note(ui, "Choose where to start. Fresh games and copied saves keep your earlier progress available."); }
             if theme::small(
                 ui,
                 Look::Secondary,
@@ -267,7 +300,7 @@ impl SavePicker {
             });
             ui.add_space(8.0);
             let (options, empty) = match self.tab {
-                Tab::ThisBuild => (&self.this_build, ""),
+                Tab::ThisBuild => (&self.this_build, "No saves found for this build."),
                 Tab::OtherBuilds => (
                     &self.other_builds,
                     "Saves from other builds appear here after you save in them.",
@@ -307,6 +340,13 @@ impl SavePicker {
             let source = options
                 .get(selected)
                 .and_then(|option| option.favorite_source.clone());
+            if !screenshot {
+                if let Some(LaunchSave::Copy(path)) = &choice {
+                    if !path.starts_with(workspace().join("data")) && !path.starts_with(&self.checkpoint_root) {
+                        note(ui, &path.display().to_string());
+                    }
+                }
+            }
 
             let export_source = match &choice {
                 Some(LaunchSave::Copy(path)) => Some(path.as_path()),
@@ -340,7 +380,7 @@ impl SavePicker {
                             );
                         }
                     }
-                    if theme::small(
+                    if (path.starts_with(workspace().join("data")) || path.starts_with(workspace().join("checkpoints"))) && theme::small(
                         ui,
                         Look::Danger,
                         Some(glyph::DELETE),
@@ -432,7 +472,7 @@ impl SavePicker {
                     Some(LaunchSave::Copy(_)) => "Play from copy",
                     None => "Play",
                 };
-                if theme::button_ex(
+                if !self.managing && theme::button_ex(
                     ui,
                     Look::Primary,
                     Size::Normal,
@@ -447,7 +487,7 @@ impl SavePicker {
                         action = Action::Launch(choice);
                     }
                 }
-                if theme::button(ui, Look::Ghost, None, "Cancel").clicked() {
+                if !self.managing && theme::button(ui, Look::Ghost, None, "Cancel").clicked() {
                     action = Action::Cancel;
                 }
                 if source.is_some()
@@ -460,7 +500,6 @@ impl SavePicker {
                 }
             });
             action
-        })
     }
 }
 

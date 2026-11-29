@@ -11,7 +11,7 @@ pub enum Mode {
     #[default]
     Runner,
     Native,
-    Virtual,
+    #[serde(alias = "Virtual")]
     Universal,
 }
 
@@ -20,7 +20,7 @@ impl Mode {
         use crate::pause_preferences::Slot;
         match self {
             Self::Runner => Slot::Controller,
-            Self::Native | Self::Virtual | Self::Universal => Slot::MouseKeyboard,
+            Self::Native | Self::Universal => Slot::MouseKeyboard,
         }
     }
 }
@@ -34,12 +34,13 @@ pub struct Layout {
     pub bindings: BTreeMap<String, u8>,
     pub virtual_bindings: BTreeMap<String, u8>,
     pub sensitivity: f32,
+    pub direct_mouse_gain: Option<f32>,
+    pub direct_mouse_smoothing_ms: u32,
     pub experimental_mouse: bool,
     pub full_turn_speed: f32,
     pub slow_look_assist: f32,
     pub prefer_mouse_device: bool,
     pub invert_y: bool,
-    pub mouse_deadzone: f32,
     pub keyboard_prompts: bool,
     pub dual_prompts: bool,
     pub prompt_colors: PromptColors,
@@ -68,12 +69,13 @@ impl Default for Layout {
             bindings: BTreeMap::new(),
             virtual_bindings: BTreeMap::new(),
             sensitivity: 3.0,
+            direct_mouse_gain: None,
+            direct_mouse_smoothing_ms: 30,
             experimental_mouse: true,
             full_turn_speed: 12000.,
             slow_look_assist: 0.20,
             prefer_mouse_device: true,
             invert_y: false,
-            mouse_deadzone: 0.18,
             keyboard_prompts: true,
             dual_prompts: true,
             prompt_colors: PromptStyle::Boulevard.palette(),
@@ -227,7 +229,6 @@ impl Layout {
         match i {0=>32,3=>b'Y',6=>b'E',7=>b'C',10=>16,11=>17,_=>0}
     }
     #[cfg(test)]
-    #[cfg(test)]
     pub fn key(&self, i: usize) -> u8 {
         self.key_for(self.start_scheme,i)
     }
@@ -235,7 +236,16 @@ impl Layout {
         let (name, default, _) = CONTROLS[i];
         if self.uses_schemes() {
             let map=match scheme { Scheme::Walking=>&self.virtual_bindings,Scheme::Driving=>&self.driving_bindings };
-            return map.get(name).copied().unwrap_or(scheme.keys()[i]);
+            return map.get(name).copied().unwrap_or_else(|| {
+                let key = scheme.keys()[i];
+                // An explicit assignment takes precedence over another button's
+                // built-in key. Keep explicitly shared keys available.
+                if CONTROLS.iter().any(|(control, _, _)| map.get(*control) == Some(&key)) {
+                    0
+                } else {
+                    key
+                }
+            });
         }
         let bindings = if self.uses_mapper() {
             &self.virtual_bindings
@@ -246,14 +256,15 @@ impl Layout {
             .get(name)
             .copied()
             .unwrap_or(match (self.mode, name) {
-                (Mode::Virtual | Mode::Universal, "LT") => 2,
-                (Mode::Virtual | Mode::Universal, "RT") => 1,
+                (Mode::Universal, "LT") => 2,
+                (Mode::Universal, "RT") => 1,
                 (Mode::Universal, "Y") => 9,
                 (Mode::Universal, "VIEW") => b'V',
                 (Mode::Universal, "RB") => b'Z',
                 _ => default,
             })
     }
+
     pub fn launch_switches(&self) -> String {
         let mut lines = Vec::new();
         if self.uses_mapper() {
@@ -272,7 +283,10 @@ impl Layout {
         lines.join("\n")
     }
     pub fn uses_mapper(&self) -> bool {
-        matches!(self.mode, Mode::Virtual | Mode::Universal)
+        self.mode == Mode::Universal
+    }
+    pub(crate) fn direct_mouse_sensitivity(&self) -> f32 {
+        self.direct_mouse_gain.unwrap_or(self.sensitivity * 0.5).clamp(0.05, 5.0)
     }
     pub fn uses_schemes(&self) -> bool {self.uses_mapper() && self.schemes_enabled}
 }
@@ -282,9 +296,20 @@ pub fn native_key(vk: u8) -> bool {
 
 #[cfg(windows)]
 #[test]
+fn legacy_virtual_layout_keeps_bindings_and_selects_automatic_input() {
+    let saved = r#"{"mode":"Virtual","last_mouse_mode":"Virtual","virtual_bindings":{"RT":71},"sensitivity":2.25}"#;
+    let layout: Layout = serde_json::from_str(saved).unwrap();
+    assert_eq!((layout.mode, layout.last_mouse_mode), (Mode::Universal, Mode::Universal));
+    assert_eq!(layout.key_for(Scheme::Walking, 7), b'G');
+    assert_eq!(layout.sensitivity, 2.25);
+    assert_eq!(serde_json::to_value(layout).unwrap()["mode"], "Universal");
+}
+
+#[cfg(windows)]
+#[test]
 fn maps_mouse_and_keyboard_to_an_xbox_report() {
     let layout = Layout {
-        mode: Mode::Virtual,
+        mode: Mode::Universal,
         ..Default::default()
     };
     assert_eq!((layout.key(6), layout.key(7)), (2, 1));
@@ -294,7 +319,7 @@ fn maps_mouse_and_keyboard_to_an_xbox_report() {
     }
     let r = virtual_pad::report(&layout, held, 8, -3);
     assert_eq!(
-        (r.buttons.raw, r.right_trigger, r.left_trigger),
+        (r.buttons, r.right_trigger, r.left_trigger),
         (0x1000, 255, 0)
     );
     assert_eq!(
@@ -303,16 +328,18 @@ fn maps_mouse_and_keyboard_to_an_xbox_report() {
     );
     assert_eq!(
         virtual_pad::report(&layout, [false; 24], 0, 0),
-        vigem_client::XGamepad::default()
+        pad_channel::PadReport::default()
     );
 }
 
 #[cfg(windows)]
-mod mouse_look;
-#[cfg(windows)]
 mod pad_channel;
 #[cfg(windows)]
 mod raw_mouse;
+#[cfg(windows)]
+mod camera_actions;
+pub(crate) mod offline_runtime;
+pub(crate) use camera_actions::configure_seat_host;
 pub(crate) mod runtime_input;
 mod prompt_movie;
 pub(crate) mod prompt_preview;
@@ -320,6 +347,7 @@ pub(crate) mod prompts;
 
 #[cfg(windows)]
 pub mod virtual_pad {
+    #[cfg(test)]
     include!("../data/palmvi_mouse_curve.rs");
 
     #[cfg(test)]
@@ -415,20 +443,17 @@ pub mod virtual_pad {
         }
     }
     use super::*;
-    use super::{
-        mouse_look::MouseLook,
-        raw_mouse::{CursorLock, RawMouse},
-    };
+    use super::raw_mouse::{CursorLock, RawMouse};
     use crate::window_metrics::{process_tree, Worker};
     use std::time::{Duration, Instant};
-    use vigem_client::{Client, TargetId, XGamepad, XTarget};
+    use super::pad_channel::PadReport;
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*,
     };
 
     pub(crate) enum Output {
+        Camera(super::camera_actions::Publisher),
         Direct(Option<super::scheme_hud::SchemeEvent>),
-        Driver(XTarget, Option<super::scheme_hud::SchemeEvent>),
         Runtime(super::pad_channel::Channel, Option<super::scheme_hud::SchemeEvent>),
     }
     #[derive(Default)]
@@ -459,19 +484,118 @@ pub mod virtual_pad {
         }
     }
     impl Output {
+        pub(crate) fn camera_only(&self) -> bool {
+            matches!(self, Self::Camera(camera) if camera.keyboard.is_none())
+        }
+
         fn update(
             &mut self,
-            report: &XGamepad,
+            report: &PadReport,
             motion: Option<([i32; 2], &Layout)>,
-        ) -> Result<(), String> {
+        ) {
             match self {
-                Self::Direct(_) => Ok(()),
-                Self::Driver(pad, _) => pad.update(report).map_err(|e| e.to_string()),
-                Self::Runtime(pad, _) => {
-                    pad.update(report, motion);
-                    Ok(())
+                Self::Camera(camera) => {
+                    if motion.is_none() { camera.release(); }
+                    let [thumb_rx, thumb_ry] = camera.minigame_stick(motion);
+                    if let Some(keyboard) = &camera.keyboard {
+                        let report = PadReport { thumb_rx, thumb_ry, ..*report };
+                        keyboard.update(&report, motion.map(|(_, layout)| ([0, 0], layout)));
+                    }
                 }
+                Self::Direct(_) => {}
+                Self::Runtime(pad, _) => pad.update(report, motion),
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mouse_only_connect_starts_in_device_mode_without_creating_a_pad() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("player.exe");
+        let game = temp.path().join(crate::EXE_NAME);
+        let host = temp.path().join("shvi");
+        let plugins = host.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let comparison = super::offline_runtime::view_variable().to_ascii_lowercase();
+        for file in [game.clone(), host.join("shvi_core.dll"), plugins.join("PalmVI-Camera-Action.asi"),
+                     plugins.join(format!("PalmVI-{comparison}.asi"))] {
+            std::fs::write(file, []).unwrap();
+        }
+        let markers = [runtime_input::CHANNEL, runtime_input::MOUSE_TRIAL, runtime_input::MOUSE_ONLY_STARTUP,
+                       "VICTORY_OMEGA_TRAINER", "VICTORY_GAME_KEYBOARD"];
+        std::fs::write(&exe, markers.join(" ")).unwrap();
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("play").arg(&game).env(super::camera_actions::ANGLE_TRIAL, "stale");
+        let job = crate::JobHandle::default();
+        job.lock().unwrap().input_trial.options = crate::input_tests::Options {
+            mouse_only_startup: true, ..Default::default()
+        }.for_play();
+        let layout = Layout { mode: Mode::Universal, ..Default::default() };
+        let Some(Output::Camera(camera)) = connect(&layout, &mut cmd, &job).unwrap() else {
+            panic!("expected camera output");
+        };
+        assert!(camera.keyboard.is_none());
+        assert!(!camera.angle_trial);
+        assert!(matches!(camera.comparison, Some(super::camera_actions::LookMethod::Device)));
+        let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+        assert_eq!(env(runtime_input::MOUSE_ONLY_STARTUP).unwrap().len(), 32);
+        assert_eq!(env(runtime_input::MOUSE_ONLY_STARTUP), env(runtime_input::MOUSE_TRIAL));
+        assert_eq!(env(runtime_input::CHANNEL), None);
+        assert_eq!(env(super::camera_actions::ANGLE_TRIAL), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn combined_camera_keeps_mapped_controls_and_motion_on_separate_channels() {
+        use windows_sys::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fixture.exe");
+        std::fs::write(&exe, format!("{} VICTORY_OMEGA_TRAINER VICTORY_GAME_KEYBOARD", runtime_input::CHANNEL)).unwrap();
+        let shvi = dir.path().join("shvi");
+        std::fs::create_dir_all(shvi.join("plugins")).unwrap();
+        for path in [shvi.join("shvi_core.dll"), shvi.join("plugins/PalmVI-Camera-Action.asi"),
+            shvi.join("plugins/PalmVI-Seat-Probe.asi"), dir.path().join(crate::EXE_NAME)] {
+            std::fs::write(path, []).unwrap();
+        }
+        let job = crate::JobHandle::default();
+        job.lock().unwrap().input_trial.options = crate::input_tests::Options {
+            camera: true, camera_actions: true, seat: true, ..Default::default()
+        };
+        let mut layout = Layout { mode: Mode::Universal, schemes_enabled: true, ..Default::default() };
+        layout.driving_bindings.insert("RT".into(), b'G');
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("play").arg(dir.path().join(crate::EXE_NAME));
+        let mut out = connect(&layout, &mut cmd, &job).unwrap().unwrap();
+        let Output::Camera(camera) = &out else { panic!("expected separate camera publisher") };
+        let name: Vec<_> = camera.keyboard.as_ref().unwrap().name.encode_utf16().chain(Some(0)).collect();
+        // Read the actual shared report as the cooperative GameInput reader does.
+        unsafe {
+            let handle = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+            assert!(!handle.is_null());
+            let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 40);
+            assert!(!view.Value.is_null());
+            let words = &*view.Value.cast::<[std::sync::atomic::AtomicU32; 10]>();
+            let read = |i: usize| words[i].load(std::sync::atomic::Ordering::SeqCst);
+            for (scheme, key) in [(Scheme::Walking, b'W'), (Scheme::Driving, b'G')] {
+                let held = std::array::from_fn(|i| layout.key_for(scheme, i) == key);
+                out.update(&report(&layout, held, 0, 0), Some(([320, -40], &layout)));
+                assert_eq!(read(2) >> 24, if scheme == Scheme::Driving { 255 } else { 0 });
+                assert_eq!(read(3) >> 16, if scheme == Scheme::Walking { 32767 } else { 0 });
+                assert_eq!([read(4), read(5), read(6)], [0; 3]);
+            }
+            if let Output::Camera(camera) = &mut out { camera.hotwire = true; }
+            let steering = PadReport { thumb_lx: 32767, ..Default::default() };
+            out.update(&steering, Some(([-256, 0], &layout)));
+            assert_eq!(read(3) as i16, 32767);
+            assert_eq!(read(4) as i16, -16383);
+            assert_eq!([read(5), read(6)], [0; 2]);
+            out.update(&steering, Some(([0, 0], &layout)));
+            assert_eq!(read(4) as i16, -16383);
+            out.update(&PadReport::default(), None);
+            assert_eq!([read(2), read(3), read(4)], [0; 3]);
+            UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
         }
     }
 
@@ -481,6 +605,122 @@ pub mod virtual_pad {
         job: &crate::JobHandle,
     ) -> Result<Option<Output>, String> {
         cmd.env_remove(runtime_input::PAD_BUTTONS);
+        if layout.uses_schemes() {
+            let mut log = job.lock().unwrap();
+            for scheme in [Scheme::Walking, Scheme::Driving] {
+                let keys = CONTROLS.iter().enumerate().map(|(i, (control, _, _))| {
+                    format!("{control}=0x{:02X}", layout.key_for(scheme, i))
+                }).collect::<Vec<_>>().join(" ");
+                log.log.report(format!("{} controller bindings (Windows key codes): {keys}", scheme.label()));
+            }
+        }
+        cmd.env_remove(runtime_input::CAMERA_PROBE);
+        const CAMERA_ACTIONS: &str = "PALMVI_CAMERA_ACTION_V1";
+        cmd.env_remove(CAMERA_ACTIONS);
+        cmd.env_remove(super::camera_actions::ANGLE_TRIAL);
+        cmd.env_remove(super::offline_runtime::view_variable());
+        cmd.env_remove("PALMVI_COMPARE_MOUSE_CAMERAS");
+        cmd.env_remove(runtime_input::MOUSE_TRIAL);
+        cmd.env_remove(runtime_input::MOUSE_ONLY_STARTUP);
+        cmd.env_remove("PALMVI_OFFLINE_INPUT_HOST_V1");
+        let mut trial = job.lock().unwrap().input_trial.options;
+        if layout.uses_mapper() && runtime_input::supports_offline_host(std::path::Path::new(cmd.get_program())) {
+            trial.seat = trial.seat_override.unwrap_or(true);
+            job.lock().unwrap().input_trial.options.seat = trial.seat;
+        }
+        let direct_default = layout.uses_mapper()
+            && !trial.mouse_only_startup
+            && super::camera_actions::supports_default_direct(cmd);
+        if direct_default {
+            trial.camera = true;
+            trial.camera_actions = true;
+            trial.direct_view = true;
+            trial.seat = trial.seat_override.unwrap_or(true);
+            job.lock().unwrap().input_trial.options = trial;
+        }
+        let camera_trial = trial.camera;
+        if camera_trial {
+            let exe = std::path::Path::new(cmd.get_program());
+            if trial.camera_actions {
+                let mapped_keyboard = !trial.mouse_only_startup && layout.uses_mapper() && runtime_input::supports_pad_channel(exe);
+                if trial.mouse_only_startup && (!runtime_input::supports_mouse_only_startup(exe) || !runtime_input::supports_mouse_trial(exe)) {
+                    return Err("This player does not include the keyboard-and-mouse-only startup test. With Mouse & keyboard selected, reinstall this source project from Installation, then select the one-launch test again.".into());
+                }
+                let integrated = !trial.direct_view && layout.mode == Mode::Universal && !runtime_input::supports_offline_host(exe)
+                    && !(trial.seat && mapped_keyboard)
+                    && runtime_input::supports_camera_actions(exe)
+                    && runtime_input::supports_camera_probe(exe)
+                    && match runtime_input::identify(exe) {
+                        runtime_input::Support::DirectSchemes => true,
+                        runtime_input::Support::Direct => !layout.uses_schemes(),
+                        _ => false,
+                    };
+                use ring::rand::{SecureRandom, SystemRandom};
+                let mut random = [0u8; 16];
+                SystemRandom::new().fill(&mut random).map_err(|_| "Could not start a private camera session")?;
+                let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                if trial.direct_view {
+                    cmd.env(super::offline_runtime::view_variable(), &token)
+                        .env("PALMVI_COMPARE_MOUSE_CAMERAS", "1");
+                } else {
+                    cmd.env(CAMERA_ACTIONS, &token);
+                }
+                if !integrated {
+                    for key in ["PALMVI_TITLE_INPUT_V2", runtime_input::CHANNEL, "PALMVI_MOUSE_DEVICE_GAIN"] {
+                        cmd.env_remove(key);
+                    }
+                    if trial.mouse_only_startup {
+                        cmd.env(runtime_input::MOUSE_TRIAL, &token)
+                            .env(runtime_input::MOUSE_ONLY_STARTUP, &token);
+                    }
+                    let angle_trial = super::camera_actions::configure_prebuilt(cmd, job, &token, direct_default)?;
+                    if angle_trial {
+                        cmd.env("PALMVI_DIRECT_MOUSE_SMOOTHING_MS", layout.direct_mouse_smoothing_ms.min(120).to_string());
+                    }
+                    job.lock().unwrap().log.report("Waiting for the gameplay camera plugin. Once it is ready, click inside the game to capture the mouse. Esc releases it.");
+                    let mut publisher = super::camera_actions::Publisher::new(token);
+                    publisher.angle_trial = angle_trial;
+                    if trial.direct_view {
+                        publisher.comparison = Some(if trial.mouse_only_startup {
+                            super::camera_actions::LookMethod::Device
+                        } else if angle_trial {
+                            super::camera_actions::LookMethod::Continuous
+                        } else {
+                            super::camera_actions::LookMethod::Gameplay
+                        });
+                    }
+                    if mapped_keyboard {
+                        let keys = super::pad_channel::Channel::create()?;
+                        cmd.env(runtime_input::CHANNEL, &keys.name);
+                        publisher.keyboard = Some(keys);
+                        job.lock().unwrap().log.report("Input test: profile keyboard and mouse-button bindings use GameInput. Only mouse motion goes to the direct camera.");
+                    }
+                    let seat_hud = trial.seat && runtime_input::supports_seat_hud(std::path::Path::new(cmd.get_program()));
+                    if seat_hud || mapped_keyboard && layout.uses_schemes() {
+                        let mut event = super::scheme_hud::SchemeEvent::create(cmd, layout.start_scheme)?;
+                        if seat_hud {
+                            event.enable_seat_indicator(cmd, layout).map_err(|e|e.to_string())?;
+                        }
+                        publisher.seat_hud = Some(event);
+                    }
+                    return Ok(Some(Output::Camera(publisher)));
+                }
+                job.lock().unwrap().log.report("Camera test: the rebuilt player will send mouse motion to the gameplay camera plugin. The plugin must confirm receipt before a swipe can be evaluated.");
+            }
+            let exe = std::path::Path::new(cmd.get_program());
+            if layout.mode == Mode::Universal && runtime_input::supports_camera_probe(exe) {
+                cmd.env(runtime_input::CAMERA_PROBE, "1");
+                if !trial.camera_actions {
+                    job.lock().unwrap().log.report("Camera test: native GameInput mouse samples enabled. PalmVI will output zero on both right-stick axes. Compare equal-distance swipes while standing still.");
+                }
+            } else {
+                for key in ["PALMVI_TITLE_INPUT_V2", runtime_input::CHANNEL, "PALMVI_MOUSE_DEVICE_GAIN"] {
+                    cmd.env_remove(key);
+                }
+                job.lock().unwrap().log.report("Camera test: baseline with the PalmVI input mapper off for this launch. This player or input method cannot run the instrumented test. Its own input settings still apply; camera movement here cannot identify its input path.");
+                return Ok(None);
+            }
+        }
         if let Some(swaps) = layout.pad_swap_argument() {
             if runtime_input::supports_button_swaps(std::path::Path::new(cmd.get_program())) {
                 cmd.env(runtime_input::PAD_BUTTONS, &swaps);
@@ -511,86 +751,67 @@ pub mod virtual_pad {
             }
             None
         };
-        let mut neptune_fixed_available = false;
-        if layout.mode == Mode::Universal {
-            use super::runtime_input::{self, Support};
-            cmd.env("PALMVI_CLASSIC_MOUSE",if layout.experimental_mouse {"0"} else {"1"});
-            cmd.env("PALMVI_SLOW_LOOK_ASSIST",layout.stick_assist().to_string());
-            let support=runtime_input::identify(std::path::Path::new(cmd.get_program()));
-            neptune_fixed_available=support==Support::Neptune && layout.virtual_bindings.is_empty() && layout.driving_bindings.is_empty() && !layout.invert_y && (!layout.uses_schemes() || layout.start_scheme==Scheme::Walking);
-            match support {
-                Support::DirectSchemes | Support::Direct if support==Support::DirectSchemes || !layout.uses_schemes() => {
-                    let mut settings: Vec<String> = (0..CONTROLS.len()).map(|i| layout.key_for(Scheme::Walking,i).to_string()).collect();
-                    settings.extend((0..CONTROLS.len()).map(|i|layout.alternate(i).to_string()));
-                    settings.push(layout.stick_gain().to_string());
-                    settings.push(u8::from(layout.invert_y).to_string());
-                    cmd.env("PALMVI_TITLE_INPUT_V2",settings.join(","));
-                    if layout.experimental_mouse && layout.prefer_mouse_device {
-                        cmd.env("PALMVI_MOUSE_DEVICE_GAIN", layout.sensitivity.to_string());
-                    } else {
-                        cmd.env_remove("PALMVI_MOUSE_DEVICE_GAIN");
-                    }
-                    if layout.experimental_mouse {
-                        job.lock().unwrap().log.report(format!("Camera: full stick at {:.0} mouse counts/s; native mouse readings {} when supported.", 1000.0/layout.stick_gain(), if layout.prefer_mouse_device {"enabled"} else {"disabled"}));
-                    } else {
-                        job.lock().unwrap().log.report("Camera: original mouse response.");
-                    }
-                    let event=if layout.uses_schemes() {
-                        let driving=(0..24).map(|i|layout.key_for(Scheme::Driving,i).to_string()).collect::<Vec<_>>().join(",");
-                        cmd.env("PALMVI_DRIVING_KEYS",driving);
-                        Some(scheme_event(cmd)?)
-                    }else{None};
-                    job.lock().unwrap().log.report("Universal input: title-window raw mouse and mapped keyboard, sampled inside the player. Click or F9 captures, Esc releases.");
-                    return Ok(Some(Output::Direct(event)));
+        use super::runtime_input::{self, Support};
+        cmd.env("PALMVI_CLASSIC_MOUSE",if layout.experimental_mouse {"0"} else {"1"});
+        cmd.env("PALMVI_SLOW_LOOK_ASSIST",layout.stick_assist().to_string());
+        let support=runtime_input::identify(std::path::Path::new(cmd.get_program()));
+        let neptune_fixed_available = layout.virtual_bindings.is_empty()
+            && layout.driving_bindings.is_empty()
+            && !layout.invert_y
+            && (!layout.uses_schemes() || layout.start_scheme == Scheme::Walking);
+        match support {
+            Support::DirectSchemes | Support::Direct if support==Support::DirectSchemes || !layout.uses_schemes() => {
+                let mut settings: Vec<String> = (0..CONTROLS.len()).map(|i| layout.key_for(Scheme::Walking,i).to_string()).collect();
+                settings.extend((0..CONTROLS.len()).map(|i|layout.alternate(i).to_string()));
+                settings.push(layout.stick_gain().to_string());
+                settings.push(u8::from(layout.invert_y).to_string());
+                cmd.env("PALMVI_TITLE_INPUT_V2",settings.join(","));
+                if camera_trial || layout.experimental_mouse && layout.prefer_mouse_device {
+                    cmd.env("PALMVI_MOUSE_DEVICE_GAIN", layout.sensitivity.to_string());
+                } else {
+                    cmd.env_remove("PALMVI_MOUSE_DEVICE_GAIN");
                 }
-                Support::Palm => {
-                    let channel = super::pad_channel::Channel::create()?;
-                    cmd.env(runtime_input::CHANNEL, &channel.name);
-                    job.lock().unwrap().log.report("Universal input: PalmVI GameInput adapter (driver-free). Click the game or press F9 for mouse look; Esc releases.");
-                    return Ok(Some(Output::Runtime(channel, prompt_event(cmd))));
+                if camera_trial {
+                    job.lock().unwrap().log.report("Camera test: a GetMouseState log entry confirms a read. Record separately whether the gameplay camera actually moved.");
+                } else if layout.experimental_mouse {
+                    job.lock().unwrap().log.report(format!("Camera: full stick at {:.0} mouse counts/s; native mouse readings {} when supported.", 1000.0/layout.stick_gain(), if layout.prefer_mouse_device {"enabled"} else {"disabled"}));
+                } else {
+                    job.lock().unwrap().log.report("Camera: original mouse response.");
                 }
-                Support::Neptune if neptune_fixed_available && !layout.uses_schemes() => {
-                    if !cmd.get_envs().any(|(k,_)| k == "VICTORY_KEYBOARD") { cmd.env("VICTORY_KEYBOARD","1"); }
-                    if !cmd.get_envs().any(|(k,_)| k == "VICTORY_MOUSE") { cmd.env("VICTORY_MOUSE",layout.sensitivity.to_string()); }
-                    job.lock().unwrap().log.report("Universal input: built-in Neptune keyboard and mouse. Disconnect physical pads, then click the game or press F9.");
-                    return Ok(None);
-                }
-                _ => job.lock().unwrap().log.report("Universal input: using the virtual Xbox controller for this executable. Reinstall compatible source builds with Universal selected for driver-free input."),
+                let event=if layout.uses_schemes() {
+                    let driving=(0..24).map(|i|layout.key_for(Scheme::Driving,i).to_string()).collect::<Vec<_>>().join(",");
+                    cmd.env("PALMVI_DRIVING_KEYS",driving);
+                    Some(scheme_event(cmd)?)
+                }else{None};
+                job.lock().unwrap().log.report("Universal input: title-window raw mouse and mapped keyboard, sampled inside the player. Click or F9 captures, Esc releases.");
+                Ok(Some(Output::Direct(event)))
             }
+            Support::Palm => {
+                let channel = super::pad_channel::Channel::create()?;
+                cmd.env(runtime_input::CHANNEL, &channel.name);
+                job.lock().unwrap().log.report("Universal input: PalmVI GameInput adapter (driver-free). Click the game or press F9 for mouse look; Esc releases.");
+                Ok(Some(Output::Runtime(channel, prompt_event(cmd))))
+            }
+            Support::Neptune if neptune_fixed_available => {
+                if !cmd.get_envs().any(|(k,_)| k == "VICTORY_KEYBOARD") { cmd.env("VICTORY_KEYBOARD","1"); }
+                if !cmd.get_envs().any(|(k,_)| k == "VICTORY_MOUSE") { cmd.env("VICTORY_MOUSE",layout.sensitivity.to_string()); }
+                job.lock().unwrap().log.report("Universal input: Neptune fixed walking controls. Disconnect physical pads, then click the game or press F9.");
+                Ok(None)
+            }
+            Support::Neptune => Err("This player supports fixed Neptune controls. Use the default walking bindings with vertical inversion off, or choose Controller in the profile.".into()),
+            _ => Err("This build does not support the selected PalmVI keyboard layout. Reinstall a compatible source project with Automatic input selected, or choose Controller or Project native in profile Controls.".into()),
         }
-        let client = match Client::connect() {
-            Ok(client)=>client,
-            Err(_) if neptune_fixed_available=>{
-                if !cmd.get_envs().any(|(k,_)| k=="VICTORY_KEYBOARD"){cmd.env("VICTORY_KEYBOARD","1");}
-                if !cmd.get_envs().any(|(k,_)| k=="VICTORY_MOUSE"){cmd.env("VICTORY_MOUSE",layout.sensitivity.to_string());}
-                job.lock().unwrap().log.report("Using Neptune's fixed walking controls. Live control schemes require the virtual Xbox driver on this prebuilt player.");
-                return Ok(None);
-            }
-            Err(e)=>{
-            let help = if layout.mode == Mode::Universal {
-                "For a compatible Git project, select Installation → Reinstall with Universal enabled. Other prebuilt players require ViGEmBus for the virtual controller fallback."
-            } else {
-                "Enable an installed ViGEmBus driver, or select runner input in Settings → Controller."
-            };
-            return Err(format!("Virtual Xbox controller unavailable ({e}). {help}"));
-            }
-        };
-        let mut pad = XTarget::new(client, TargetId::XBOX360_WIRED);
-        pad.plugin()
-            .and_then(|()| pad.wait_ready())
-            .map_err(|e| format!("Connecting virtual controller: {e}"))?;
-        Ok(Some(Output::Driver(pad, prompt_event(cmd))))
     }
 
     fn axis(positive: bool, negative: bool) -> i16 {
         (positive as i16 - negative as i16) * 32767
     }
 
-    pub(super) fn report(layout: &Layout, held: [bool; 24], dx: i16, dy: i16) -> XGamepad {
-        let mut p = XGamepad::default();
+    pub(super) fn report(layout: &Layout, held: [bool; 24], dx: i16, dy: i16) -> PadReport {
+        let mut p = PadReport::default();
         for (i, (_, _, mask)) in CONTROLS.iter().enumerate() {
             if held[i] {
-                p.buttons.raw |= mask;
+                p.buttons |= mask;
             }
         }
         p.left_trigger = if held[6] { 255 } else { 0 };
@@ -617,13 +838,16 @@ pub mod virtual_pad {
             let mut refreshed = Instant::now();
             let mut capture: Option<(windows_sys::Win32::Foundation::HWND, RawMouse, CursorLock)> =
                 None;
-            let mut look = MouseLook::default();
-            let mut response = [MouseAxis::default(); 2];
-            let mut last_tick = Instant::now();
             let mut wheel = Wheel::default();
             let mut pause_down = false;
-            let universal = layout.mode == Mode::Universal;
-            let mut paused = universal;
+            let external_camera = matches!(pad, Output::Camera(_));
+            let combined = matches!(&pad, Output::Camera(camera) if camera.keyboard.is_some());
+            let show_seat_indicator = external_camera && job.lock().unwrap().input_trial.options.seat;
+            let mut next_indicator_tick = Instant::now();
+            let mut previous_seat = None;
+            let mut first_camera_motion = true;
+            let mut camera_toast = super::scheme_hud::CameraToast::default();
+            let mut paused = true;
             let mut last_window = std::ptr::null_mut();
             let mut left_down = false;
             let mut ignore_left = false;
@@ -631,7 +855,7 @@ pub mod virtual_pad {
             let mut hud = super::scheme_hud::SessionHud::default();
             let mut player_drawing = false;
             while stop.recv_timeout(Duration::from_millis(if capture.is_some() {
-                4
+                if external_camera { 1 } else { 4 }
             } else {
                 16
             })) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -644,14 +868,60 @@ pub mod virtual_pad {
                     family = process_tree(pid);
                     refreshed = Instant::now();
                 }
-                let focused = family.contains(&owner) && !hwnd.is_null();
+                let mut focused = family.contains(&owner) && !hwnd.is_null();
+                let now = Instant::now();
+                camera_toast.expire(focused && !paused && capture.is_some(), now);
                 let key_down = |key: i32| unsafe { GetAsyncKeyState(key) < 0 };
-                if layout.uses_schemes(){
+                if show_seat_indicator && now >= next_indicator_tick {
+                    next_indicator_tick = now + Duration::from_millis(50);
+                    let observed = job.lock().unwrap().input_trial.seat_indicator;
+                    let previous = scheme.current;
+                    scheme.observe_seat(observed, now);
+                    if combined && layout.uses_schemes() && scheme.current != previous {
+                        job.lock().unwrap().log.report(format!("Input test: seat changed keyboard bindings to {}.", scheme.current.label()));
+                    }
+                    let visible = if combined && layout.uses_schemes() { Some(scheme.current) } else { observed };
+                    let mut native = false;
+                    if let Output::Camera(camera) = &mut pad {
+                        if let Some(event) = camera.seat_hud.as_mut() {
+                            if previous_seat != visible {
+                                match event.show_seat(visible) {
+                                    Ok(()) => previous_seat = visible,
+                                    Err(e) => job.lock().unwrap().log.report(format!("Control scheme HUD signal failed: {e}")),
+                                }
+                            }
+                            native = event.drawing_in_player(now);
+                            if native && !player_drawing { job.lock().unwrap().log.report("Control scheme HUD confirmed in the game frame."); }
+                            player_drawing = native;
+                        }
+                    }
+                    hud.tick((focused && visible.is_some() && !native).then_some(hwnd), &layout,
+                        scheme.current, scheme.expanded(now), now, |msg| job.lock().unwrap().log.report(msg));
+                }
+                let mut camera_ready = true;
+                if let Output::Camera(camera) = &mut pad {
+                    camera_ready = focused && match camera.ready(owner, &job) {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            job.lock().unwrap().log.report(format!("Camera test stopped: {e}"));
+                            break;
+                        }
+                    };
+                    if !combined { focused &= camera_ready; }
+                }
+                if layout.uses_schemes() && (!external_camera || combined) {
                     let now=Instant::now();
                     let keys=[layout.scheme_prev_key,layout.scheme_next_key].map(|key|focused && key_down(i32::from(key)));
                     let previous=scheme.current;
                     if scheme.poll(focused,keys,now){
-                        if let Output::Direct(Some(event)) | Output::Driver(_,Some(event)) | Output::Runtime(_,Some(event)) = &pad {
+                        if let Output::Camera(camera) = &pad {
+                            if let Some(event) = &camera.seat_hud {
+                                if let Err(e) = event.select(scheme.current) {
+                                    job.lock().unwrap().log.report(format!("Could not update prompt scheme: {e}"));
+                                }
+                            }
+                        }
+                        if let Output::Direct(Some(event)) | Output::Runtime(_,Some(event)) = &pad {
                             if let Err(e)=event.select(scheme.current){
                                 if matches!(pad, Output::Direct(_)) { scheme.current=previous; }
                                 job.lock().unwrap().log.report(format!("Could not change control scheme: {e}"));
@@ -661,31 +931,31 @@ pub mod virtual_pad {
                             job.lock().unwrap().log.push(format!("PalmVI input: switched to {}.", scheme.current.label()));
                         }
                     }
-                    let native = match &mut pad {
-                        Output::Direct(Some(event)) | Output::Driver(_,Some(event)) | Output::Runtime(_,Some(event)) => event.drawing_in_player(now),
-                        _ => false,
-                    };
-                    if native != player_drawing {
-                        job.lock().unwrap().log.report(if native { "Control scheme HUD rendering inside the player." } else { "Control scheme HUD returned to the Windows overlay." });
-                        player_drawing = native;
+                    if !show_seat_indicator {
+                        let native = match &mut pad {
+                            Output::Direct(Some(event)) | Output::Runtime(_,Some(event)) => event.drawing_in_player(now),
+                            _ => false,
+                        };
+                        if native != player_drawing {
+                            job.lock().unwrap().log.report(if native { "Control scheme HUD rendering inside the player." } else { "Control scheme HUD returned to the Windows overlay." });
+                            player_drawing = native;
+                        }
+                        hud.tick((focused && !native).then_some(hwnd), &layout, scheme.current, scheme.expanded(now),
+                            now, |message| job.lock().unwrap().log.report(message));
                     }
-                    hud.tick((focused && !native).then_some(hwnd), &layout, scheme.current, scheme.expanded(now),
-                        now, |message| job.lock().unwrap().log.report(message));
                 }
                 if matches!(pad,Output::Direct(_)){continue;}
                 let binding=|i|layout.key_for(scheme.current,i);
                 let window = if focused { hwnd } else { std::ptr::null_mut() };
                 if last_window != window {
                     capture.take();
-                    let _ = pad.update(&XGamepad::default(), None);
-                    look = MouseLook::default();
-                    response = [MouseAxis::default();2];
+                    pad.update(&PadReport::default(), None);
+
+
                     wheel = Wheel::default();
-                    if universal {
-                        paused = true;
-                    }
+                    paused = true;
                     last_window = window;
-                    pause_down = focused && (key_down(0x77) || (universal && key_down(0x78)));
+                    pause_down = focused && (key_down(0x78) || !external_camera && key_down(0x77));
                     left_down = focused && key_down(1);
                     ignore_left = false;
                 }
@@ -694,93 +964,85 @@ pub mod virtual_pad {
                 }
 
                 let left = key_down(1);
-                let toggle = key_down(0x77) || (universal && key_down(0x78));
-                if toggle && !pause_down {
+                let toggle = key_down(0x78) || !external_camera && key_down(0x77);
+                if external_camera && (!camera_ready || key_down(0x1b) || key_down(0x70) || key_down(i32::from(b'P'))) {
+                    // F1, P and Esc can open menus outside the camera plugin.
+                    paused = true;
+                } else if toggle && !pause_down {
                     paused = !paused;
-                } else if universal {
-                    if key_down(0x1b) {
-                        paused = true;
-                    } else if paused && left && !left_down && CursorLock::over_client(hwnd) {
-                        paused = false;
-                        ignore_left = true;
-                    }
+                } else if key_down(0x1b) {
+                    paused = true;
+                } else if paused && left && !left_down && CursorLock::over_client(hwnd) {
+                    paused = false;
+                    ignore_left = true;
                 }
                 pause_down = toggle;
                 left_down = left;
                 ignore_left &= left;
                 if paused {
                     if capture.take().is_some() {
-                        let _ = pad.update(&XGamepad::default(), None);
-                        look = MouseLook::default();
-                        response = [MouseAxis::default();2];
+                        pad.update(&PadReport::default(), None);
+
+
                         wheel = Wheel::default();
                     }
-                    if universal {
+                    if !external_camera || combined {
                         let held = std::array::from_fn(|i| {
-                            binding(i) >= 8 && key_down(i32::from(binding(i))) || layout.alternate(i)!=0 && key_down(i32::from(layout.alternate(i)))
+                            let pressed = |key| key >= 8 && key_down(i32::from(key));
+                            pressed(binding(i)) || pressed(layout.alternate(i))
                         });
-                        if let Err(e) =
-                            pad.update(&report(&layout, held, 0, 0), Some(([0, 0], &layout)))
-                        {
-                            job.lock()
-                                .unwrap()
-                                .log
-                                .push(format!("Controller disconnected: {e}"));
-                            break;
-                        }
+                        pad.update(&report(&layout, held, 0, 0), Some(([0, 0], &layout)));
                     }
                     continue;
                 }
                 if capture.is_none() {
-                    let Some(cursor) = CursorLock::acquire(hwnd) else {
+                    let Some(cursor) = CursorLock::acquire(hwnd, external_camera) else {
                         continue;
                     };
                     match RawMouse::open() {
                         Ok(raw) => capture = Some((hwnd, raw, cursor)),
                         Err(error) => {
-                            job.lock().unwrap().log.push(format!("Virtual mouse capture failed: {error}. Select runner input to try its mouse support."));
+                            job.lock().unwrap().log.push(format!("Mouse capture failed: {error}. Select runner input to try its mouse support."));
                             break;
                         }
                     }
-                    last_tick = Instant::now();
+                    if let Output::Camera(camera) = &mut pad {
+                        camera.publish([0, 0], &layout);
+                        if let Some(method) = camera.comparison {
+                            camera_toast.show(hwnd, method.label(), now);
+                        }
+                        first_camera_motion = true;
+                        job.lock().unwrap().log.report("Camera test: captured raw mouse input for the gameplay plugin.");
+                    }
+
                     continue;
                 }
                 let now = Instant::now();
-                let (delta, wheel_delta) = capture.as_ref().unwrap().1.delta();
-                let [dx, dy] = if matches!(pad, Output::Runtime(..)) {
-                    [0, 0]
-                } else if universal {
-                    let dt = now.duration_since(last_tick).as_secs_f32();
-                    for (axis, counts) in response.iter_mut().zip(delta) {
-                        axis.sample_for_mode(counts, dt, layout.stick_gain(), !layout.experimental_mouse);
+                if external_camera {
+                    capture.as_mut().unwrap().2.refresh_camera_cursor(now);
+                }
+                let (delta, wheel_delta, motion_source) = capture.as_mut().unwrap().1.delta(external_camera);
+                if let Output::Camera(camera) = &mut pad {
+                    camera.hotwire = combined && camera.angle_trial && key_down(0x77); // F8 while captured.
+                    camera.publish(delta, &layout);
+                    if first_camera_motion && delta != [0, 0] {
+                        first_camera_motion = false;
+                        job.lock().unwrap().log.report(format!("Camera test: first movement sent via {motion_source} (dx={}, dy={}).", delta[0], delta[1]));
                     }
-                    mouse_stick(response, layout.stick_assist()).map(|v| (v.clamp(-1.,1.)*32767.).round() as i16)
-                } else {
-                    look.sample(
-                        delta,
-                        now.duration_since(last_tick),
-                        layout.sensitivity,
-                        layout.mouse_deadzone,
-                    )
-                };
-                last_tick = now;
+                    if !combined { continue; }
+                }
                 let mut held = std::array::from_fn(|i| {
-                    !(ignore_left && binding(i) == 1) && key_down(i32::from(binding(i))) || layout.alternate(i)!=0 && key_down(i32::from(layout.alternate(i)))
+                    let pressed = |key| key != 0 && !(ignore_left && key == 1) && key_down(i32::from(key));
+                    pressed(binding(i)) || pressed(layout.alternate(i))
                 });
                 if layout.mode == Mode::Universal {
                     if let Some(button) = wheel.button(now, wheel_delta) {
                         held[button] = true;
                     }
                 }
-                if let Err(e) = pad.update(&report(&layout, held, dx, dy), Some((delta, &layout))) {
-                    job.lock()
-                        .unwrap()
-                        .log
-                        .push(format!("Virtual controller disconnected: {e}"));
-                    break;
-                }
+                pad.update(&report(&layout, held, 0, 0), Some((delta, &layout)));
             }
-            let _ = pad.update(&XGamepad::default(), None);
+            pad.update(&PadReport::default(), None);
         })
     }
 }

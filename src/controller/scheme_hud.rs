@@ -16,8 +16,43 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+// Short, non-activating status window for the live camera comparison.
+#[derive(Default)]
+pub(super) struct CameraToast(Option<(HWND, Instant)>);
+impl CameraToast {
+    pub(super) fn expire(&mut self, captured: bool, now: Instant) {
+        if self.0.is_some_and(|(_, end)| !captured || now >= end) {
+            if let Some((window, _)) = self.0.take() { unsafe { DestroyWindow(window); } }
+        }
+    }
+    pub(super) fn show(&mut self, game: HWND, label: &str, now: Instant) {
+        self.expire(false, now);
+        let text: Vec<u16> = format!("{label}     ·     F10 to switch\0").encode_utf16().collect();
+        let mut bounds: RECT = unsafe { std::mem::zeroed() };
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe {
+            if GetClientRect(game, &mut bounds) == 0 || ClientToScreen(game, &mut origin) == 0 { return; }
+            let width = 270.min(bounds.right);
+            let window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows_sys::w!("STATIC"), text.as_ptr(), WS_POPUP | 0x201, // SS_CENTERIMAGE | SS_CENTER
+                origin.x + (bounds.right-width)/2, origin.y + (bounds.bottom-66).max(0), width, 32,
+                null_mut(), null_mut(), null_mut(), null_mut());
+            if window.is_null() { return; }
+            SendMessageW(window, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 0);
+            SetLayeredWindowAttributes(window, 0, 238, LWA_ALPHA);
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            UpdateWindow(window);
+            self.0 = Some((window, now + Duration::from_secs(2)));
+        }
+    }
+}
+impl Drop for CameraToast {
+    fn drop(&mut self) { self.expire(false, Instant::now()); }
+}
+
 pub(crate) struct SchemeEvent {
     handle: HANDLE,
+    visible: HANDLE,
     native: Option<NativeHud>,
 }
 
@@ -60,6 +95,7 @@ impl SchemeEvent {
         }
         let event = Self {
             handle,
+            visible: null_mut(),
             native: None,
         };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -131,6 +167,24 @@ impl SchemeEvent {
             .last_draw
             .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
     }
+    pub fn enable_seat_indicator(&mut self, cmd: &mut std::process::Command, layout: &Layout) -> io::Result<()> {
+        self.enable_native(cmd, layout)?;
+        let base = cmd.get_envs().find(|(k, _)| *k == "PALMVI_SCHEME_EVENT_V1")
+            .and_then(|(_, v)| v).and_then(|v| v.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
+        let name = format!("{base}-visible");
+        let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        self.visible = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
+        if self.visible.is_null() { return Err(io::Error::last_os_error()); }
+        cmd.env("PALMVI_HUD_VISIBLE_V1", name);
+        Ok(())
+    }
+    pub fn show_seat(&self, scheme: Option<Scheme>) -> io::Result<()> {
+        if let Some(selected) = scheme { self.select(selected)?; }
+        // A player with just the prompt reader still consumes the scheme event.
+        if self.visible.is_null() { return Ok(()); }
+        let ok = unsafe { if scheme.is_some() { SetEvent(self.visible) } else { ResetEvent(self.visible) } };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
     pub fn select(&self, scheme: Scheme) -> io::Result<()> {
         let ok = unsafe {
             if scheme == Scheme::Driving {
@@ -149,6 +203,7 @@ impl SchemeEvent {
 impl Drop for SchemeEvent {
     fn drop(&mut self) {
         unsafe {
+            if !self.visible.is_null() { CloseHandle(self.visible); }
             CloseHandle(self.handle);
         }
     }

@@ -43,6 +43,28 @@ fn symbol(button: u8, layout: &Layout, scheme: Scheme) -> Vec<u16> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_custom_space_binding_owns_space_in_input_and_keycaps() {
+    let mut layout = Layout {
+        mode: super::Mode::Universal,
+        ..Layout::default()
+    };
+    assert_eq!(symbol(32, &layout, Scheme::Walking), vec![32]);
+    layout.virtual_bindings.insert("A".into(), 32);
+    layout.virtual_bindings.insert("LS".into(), 0xa0);
+
+    let pressed: [bool; super::CONTROLS.len()] =
+        std::array::from_fn(|i| layout.key_for(Scheme::Walking, i) == 32);
+    assert_eq!(pressed.iter().filter(|&&held| held).count(), 1);
+    assert!(pressed[0]);
+    assert_eq!(symbol(30, &layout, Scheme::Walking), vec![32]);
+    assert_eq!(symbol(16, &layout, Scheme::Walking), vec![0xa0]);
+    assert_eq!(symbol(32, &layout, Scheme::Walking), vec![0]);
+    assert!(!preview_layers(32, &layout).is_empty());
+    assert_eq!(layout.key_for(Scheme::Driving, 5), 32);
+}
+
 fn tag(out: &mut Vec<u8>, code: u16, payload: &[u8]) {
     out.extend(((code << 6) | payload.len().min(63) as u16).to_le_bytes());
     if payload.len() >= 63 {

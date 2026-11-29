@@ -3,8 +3,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 const SHADER_STAMP: &str = "mandyhub-shaders-ahead.txt";
-const SHADER_CACHE: [&str; 2] = [SHADER_STAMP, "shaders"];
-const RENDER_CACHE: [&str; 3] = [SHADER_STAMP, "shaders", "pipelines"];
+const SHADER_CACHE: [&str; 3] = [SHADER_STAMP, crate::shader_history::FILE, "shaders"];
+const RENDER_CACHE: [&str; 4] = [SHADER_STAMP, crate::shader_history::FILE, "shaders", "pipelines"];
 
 pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -102,7 +102,7 @@ pub fn clear_shaders(root: &Path, key: &str) -> io::Result<()> {
     clear_cache_entries(root, key, &SHADER_CACHE)
 }
 
-fn managed_project_dir(root: &Path, area: &str, key: &str) -> io::Result<PathBuf> {
+pub(crate) fn managed_project_dir(root: &Path, area: &str, key: &str) -> io::Result<PathBuf> {
     check_key(key)?;
     check_folder(root)?;
     let base = root.join(area);

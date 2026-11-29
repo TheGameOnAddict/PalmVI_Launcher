@@ -4,6 +4,7 @@ use egui::{Align2, Color32, Id, Rect, pos2};
 
 pub(super) fn key_label(v: u8) -> String {
     match v {
+        0 => "Unbound".into(),
         1 => "Mouse 1".into(),
         2 => "Mouse 2".into(),
         4 => "Mouse 3".into(),
@@ -323,7 +324,7 @@ struct Capture {
 }
 
 #[cfg(windows)]
-fn captured(ready: &mut bool, virtual_mode: bool) -> Option<u8> {
+fn captured(ready: &mut bool, mapped_input: bool) -> Option<u8> {
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::GetAsyncKeyState,
         WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
@@ -345,8 +346,8 @@ fn captured(ready: &mut bool, virtual_mode: bool) -> Option<u8> {
     }
     pressed.filter(|&vk| {
         *ready
-            && if virtual_mode {
-                vk != 0x77
+            && if mapped_input {
+                !matches!(vk, 0x77 | 0x78)
             } else {
                 crate::controller::native_key(vk)
             }
@@ -362,7 +363,7 @@ pub(super) fn diagram(
     ui: &mut Ui,
     scope: Id,
     keys: &[Option<u8>; 24],
-    virtual_mode: bool,
+    mapped_input: bool,
     scheme: Option<Scheme>,
 ) -> Option<(usize, Option<u8>)> {
     let mut capture = ui
@@ -378,12 +379,12 @@ pub(super) fn diagram(
             key_label(keys[c.index].unwrap_or(0))
         ));
         let mut finished = false;
-        if let Some(v) = captured(&mut c.ready, virtual_mode) {
+        if let Some(v) = captured(&mut c.ready, mapped_input) {
             change = Some((c.index, Some(v)));
             finished = true;
         }
         ui.horizontal_wrapped(|ui| {
-            if virtual_mode {
+            if mapped_input {
                 for v in [1, 2, 4, 5, 6] {
                     if theme::small(ui, Look::Secondary, None, &key_label(v), true).clicked() {
                         change = Some((c.index, Some(v)));
@@ -488,11 +489,11 @@ pub(super) fn input_method(ui: &mut Ui, layout: &mut PadLayout) {
     if layout.mode != Mode::Runner {
         ui.collapsing("Input compatibility", |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [(Mode::Universal, "Automatic"), (Mode::Native, "Project native"), (Mode::Virtual, "Virtual controller")] {
+                for (mode, label) in [(Mode::Universal, "Automatic"), (Mode::Native, "Project native")] {
                     if choice(ui, &mut layout.mode, mode, label) { layout.last_mouse_mode = mode; }
                 }
             });
-            note(ui, "Automatic uses the input support available in the player. Virtual controller requires ViGEmBus.");
+            note(ui, "Automatic uses PalmVI’s built-in mapper on compatible players. Project native uses the build’s own keyboard controls.");
         });
     }
 }
@@ -539,12 +540,6 @@ pub(super) fn panel(ui: &mut Ui, layout: &mut PadLayout, page: Page) {
                         "The active scheme appears at the top center. Compatible players draw it directly into the game.",
                     );
                 }
-                if layout.mode == Mode::Universal {
-                    note(
-                        ui,
-                        "Neptune’s built-in bindings work without a driver. Custom live schemes on its prebuilt player require ViGEmBus.",
-                    );
-                }
             }
         }
         Page::Camera => camera(ui, layout),
@@ -572,7 +567,7 @@ pub(super) fn panel(ui: &mut Ui, layout: &mut PadLayout, page: Page) {
             } else {
                 note(
                     ui,
-                    "Choose Mouse & keyboard or Virtual pad as the input method to customize in-game keycaps.",
+                    "Choose Automatic under Input compatibility to customize in-game keycaps.",
                 );
             }
         }
@@ -626,22 +621,22 @@ fn camera(ui: &mut Ui, layout: &mut PadLayout) {
     if !layout.uses_mapper() {
         note(
             ui,
-            "PalmVI camera tuning is available with Mouse & keyboard or Virtual pad input.",
+            "Choose Automatic under Input compatibility to tune the mouse camera.",
         );
         return;
     }
-    note(
-        ui,
-        if layout.mode == Mode::Universal {
-            "Click the game or press F9 to capture the mouse. Esc releases it for menus."
-        } else {
-            "F8 toggles mouse look. Switching windows releases input."
-        },
-    );
+    note(ui, "Click inside the game to capture the mouse. Esc releases it for menus.");
     ui.add_space(8.);
-    ui.add(egui::Slider::new(&mut layout.sensitivity, 0.1..=5.).text("Mouse sensitivity"));
-    if layout.mode == Mode::Universal {
-        ui.add_space(8.);
+    let mut sensitivity = layout.direct_mouse_sensitivity();
+    if ui.add(egui::Slider::new(&mut sensitivity, 0.05..=5.).text("Direct mouse sensitivity")).changed() {
+        layout.direct_mouse_gain = Some(sensitivity);
+    }
+    ui.add(egui::Slider::new(&mut layout.direct_mouse_smoothing_ms, 0..=120)
+        .text("Direct mouse smoothing").suffix(" ms"));
+    note(ui, "0 is immediate. Higher values spread movement across game ticks. Changes apply on the next launch. Hold F8 during hotwiring to position and hold the right stick with the mouse.");
+    ui.add_space(8.);
+    egui::CollapsingHeader::new("Mouse settings for other players").show(ui, |ui| {
+        ui.add(egui::Slider::new(&mut layout.sensitivity, 0.1..=5.).text("Mouse sensitivity"));
         theme::toggle(
             ui,
             &mut layout.experimental_mouse,
@@ -670,51 +665,13 @@ fn camera(ui: &mut Ui, layout: &mut PadLayout) {
                 "Deliver mouse motion directly when the game reads a mouse device.",
             );
         }
-    } else {
-        let mut deadzone = layout.mouse_deadzone * 100.;
-        if ui
-            .add(
-                egui::Slider::new(&mut deadzone, 0.0..=35.)
-                    .integer()
-                    .suffix("%")
-                    .text("Stick deadzone compensation"),
-            )
-            .changed()
-        {
-            layout.mouse_deadzone = deadzone / 100.;
-        }
-    }
+    });
     theme::toggle(
         ui,
         &mut layout.invert_y,
         "Invert vertical look",
         "Moving the mouse up tilts the camera down.",
     );
-    ui.separator();
-    let id = ui.id().with("driver-status");
-    #[cfg(windows)]
-    if theme::small(
-        ui,
-        Look::Secondary,
-        None,
-        "Check virtual controller driver",
-        true,
-    )
-    .clicked()
-    {
-        let ready = vigem_client::Client::connect().is_ok();
-        ui.data_mut(|d| d.insert_temp(id, ready));
-    }
-    if let Some(ready) = ui.data(|d| d.get_temp::<bool>(id)) {
-        note(
-            ui,
-            if ready {
-                "ViGEmBus is ready."
-            } else {
-                "ViGEmBus is unavailable."
-            },
-        );
-    }
 }
 
 fn bindings(ui: &mut Ui, layout: &mut PadLayout) {
@@ -745,9 +702,12 @@ fn bindings(ui: &mut Ui, layout: &mut PadLayout) {
     }
     note(
         ui,
-        "Select an action or a controller button, then press the key to bind.",
+        "Select a controller button or its action, then press the key to bind. Action names follow the game's default controller layout.",
     );
     let keys = std::array::from_fn(|i| Some(layout.key_for(editing, i)));
+    if layout.uses_schemes() && keys.contains(&Some(0)) {
+        note(ui, "A custom assignment replaced a default key. Bind any Unbound action to another key.");
+    }
 
     if let Some((i, new)) = diagram(
         ui,

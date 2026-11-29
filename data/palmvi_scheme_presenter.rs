@@ -100,6 +100,7 @@ mod palmvi_scheme {
 
     pub(super) struct Hud {
         scheme: Event,
+        visible: Option<Event>,
         drawn: Event,
         artwork: Vec<Art>,
         cache: std::collections::HashMap<(usize, u32, i32), Option<Sprite>>,
@@ -133,10 +134,14 @@ mod palmvi_scheme {
                 });
             }
             let scheme = Event::open("PALMVI_SCHEME_EVENT_V1", 0x0010_0000)?;
+            let visible = if std::env::var_os("PALMVI_HUD_VISIBLE_V1").is_some() {
+                Some(Event::open("PALMVI_HUD_VISIBLE_V1", 0x0010_0000)?)
+            } else { None };
             let drawn = Event::open("PALMVI_HUD_DRAWN_V1", 2)?;
             let driving = unsafe { WaitForSingleObject(scheme.0, 0) } == 0;
             Some(Self {
                 scheme,
+                visible,
                 drawn,
                 artwork,
                 cache: Default::default(),
@@ -155,6 +160,9 @@ mod palmvi_scheme {
             format: DXGI_FORMAT,
         ) {
             let now = Instant::now();
+            if self.visible.as_ref().is_some_and(|event| unsafe { WaitForSingleObject(event.0, 0) } != 0) {
+                return;
+            }
             let driving = unsafe { WaitForSingleObject(self.scheme.0, 0) } == 0;
             if driving != self.driving {
                 self.driving = driving;

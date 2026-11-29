@@ -95,6 +95,7 @@ pub(super) struct Carousel {
     pub current: Scheme,
     down: Option<[bool; 2]>,
     until: Option<Instant>,
+    last_seat: Option<Scheme>,
 }
 impl Carousel {
     pub fn new(current: Scheme) -> Self {
@@ -102,6 +103,7 @@ impl Carousel {
             current,
             down: None,
             until: None,
+            last_seat: None,
         }
     }
     pub fn poll(&mut self, focused: bool, down: [bool; 2], now: Instant) -> bool {
@@ -117,9 +119,22 @@ impl Carousel {
         if direction == 0 {
             return false;
         }
-        self.current = self.current.cycle(direction);
-        self.until = Some(now + Duration::from_secs(3));
+        self.select(self.current.cycle(direction), now);
         true
+    }
+    pub fn select(&mut self, selected: Scheme, now: Instant) {
+        if self.current != selected {
+            self.current = selected;
+            self.until = Some(now + Duration::from_secs(3));
+        }
+    }
+    pub fn observe_seat(&mut self, observed: Option<Scheme>, now: Instant) {
+        if let Some(selected) = observed {
+            if self.last_seat != Some(selected) {
+                self.last_seat = Some(selected);
+                self.select(selected, now);
+            }
+        }
     }
     pub fn expanded(&self, now: Instant) -> bool {
         self.until.is_some_and(|t| now < t)
@@ -129,6 +144,19 @@ impl Carousel {
 mod tests {
     use super::*;
     use crate::controller::Mode;
+    #[test]
+    fn a_manual_scheme_survives_repeated_or_missing_seat_readings() {
+        let now = Instant::now();
+        let mut carousel = Carousel::new(Scheme::Walking);
+        carousel.observe_seat(Some(Scheme::Walking), now);
+        carousel.select(Scheme::Driving, now);
+        carousel.observe_seat(None, now);
+        carousel.observe_seat(Some(Scheme::Walking), now);
+        assert_eq!(carousel.current, Scheme::Driving);
+        carousel.observe_seat(Some(Scheme::Driving), now);
+        carousel.observe_seat(Some(Scheme::Walking), now);
+        assert_eq!(carousel.current, Scheme::Walking);
+    }
     #[test]
     fn drive_keys_move_triggers_and_preserve_walk_edits() {
         let mut l = Layout {
