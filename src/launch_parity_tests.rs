@@ -48,7 +48,7 @@ fn project_cache_folder_replaces_the_launch_switch_for_play_and_warmup() {
         ..Default::default()
     });
     let launch = saved.launch(&p.repo, false);
-    let command = game_command(&temp.path().join("fixture.exe"), &p, &launch).unwrap();
+    let command = game_command(&temp.path().join("fixture.exe"), &p, &launch, None).unwrap();
     assert_eq!(launch_folder(&command, "VICTORY_CACHE_DIR"), Some(cache.clone()));
     assert_eq!(launch_folder(&child_command(&command), "VICTORY_CACHE_DIR"), Some(cache));
 }

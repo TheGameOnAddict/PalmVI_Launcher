@@ -840,7 +840,7 @@ impl App {
         }
         let key = project_key(&project.repo);
         if self.saved.project_launch.get(&key).is_some_and(|launch| {
-            launch.args.is_none() && launch.switches.is_none() && launch.graphics.is_none() && launch.draw_cutoff.is_none() && launch.framegen_startup.is_none()
+            launch.foxhound == crate::foxhound::Overrides::default() && launch.args.is_none() && launch.switches.is_none() && launch.graphics.is_none() && launch.draw_cutoff.is_none() && launch.framegen_startup.is_none()
                 && launch.controller.is_none()
                 && !launch.pending_setup && !launch.nvidia_defaults_initialized && launch.notes.is_empty() && !launch.has_confirmed_preset() && launch.reviewed_script_revision.is_none()
         }) {
@@ -881,6 +881,15 @@ impl App {
     }
 
     fn project_launch_card(&mut self, ui: &mut Ui, project: &Project) {
+        let root = crate::project_script_root(project);
+        if crate::foxhound::supported(&root) {
+            let launch = self.saved.project_launch.entry(project_key(&project.repo)).or_default();
+            let switches = crate::foxhound::switch_overrides(&root, launch.switches.as_deref().unwrap_or_default());
+            theme::card(ui, 18.0, |ui| crate::foxhound::editor(ui, &mut launch.foxhound,
+                launch.graphics.is_some(), launch.args.as_ref().is_some_and(|v| !v.is_empty()),
+                &switches));
+            ui.add_space(8.0);
+        }
         let native_nvidia = crate::nvidia_rt::supported(&crate::project_script_root(project));
         let inherited_graphics = self.saved.default_graphics();
         let revision = self.state_of(&project.repo).and_then(|s| s.built);

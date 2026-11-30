@@ -196,6 +196,19 @@ fn detect() -> Machine {
     Machine::default()
 }
 
+pub(crate) fn foxhound_wave32() -> bool {
+    let machine = detect();
+    machine.gpus.iter().any(|gpu| gpu.vendor == 0x10de) || !machine.gpus.iter().any(|gpu| gpu.vendor == 0x1002)
+}
+
+pub(crate) fn foxhound_vram_mb() -> Option<u64> {
+    detect().gpus.iter().map(|gpu| gpu.vram_bytes / (1024 * 1024)).max()
+}
+
+pub(crate) fn foxhound_rtx50() -> bool {
+    detect().gpus.iter().any(|gpu| gpu.vendor == 0x10de && gpu.name.to_ascii_lowercase().contains("rtx 50"))
+}
+
 #[derive(Default)]
 pub struct Panel {
     request: Option<mpsc::Receiver<Machine>>,

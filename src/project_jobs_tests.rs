@@ -95,9 +95,9 @@ fn install_and_update_two_local_git_projects() {
         let b = jobs.start(&second.repo, true, "Install or update").unwrap();
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|threads| {
-            let update = threads.spawn(|| { barrier.wait(); install(&a, &ctx, &first, true) });
+            let update = threads.spawn(|| { barrier.wait(); install(&a, &ctx, &first, true, false) });
             barrier.wait();
-            install(&b, &ctx, &second, second_is_update).unwrap_or_else(|e| panic!("{e}\n{}", b.lock().unwrap().log.preview()));
+            install(&b, &ctx, &second, second_is_update, false).unwrap_or_else(|e| panic!("{e}\n{}", b.lock().unwrap().log.preview()));
             update.join().unwrap().unwrap_or_else(|e| panic!("{e}\n{}", a.lock().unwrap().log.preview()));
         });
         a.lock().unwrap().running = false;

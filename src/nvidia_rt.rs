@@ -308,7 +308,7 @@ mod tests {
             local_exe: Some(root.join("victory.exe").display().to_string()), archive_exe: None };
         let mut l = crate::Saved::default().launch(&p.repo, false);
         l.args = vec!["--console".into(), "series-s".into(), "--dlss".into(), "balanced".into()];
-        let command = crate::game_command(&root.join("victory.exe"), &p, &l).unwrap();
+        let command = crate::game_command(&root.join("victory.exe"), &p, &l, None).unwrap();
         let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy()).collect();
         assert_eq!(args[0], "play");
         assert!(args.iter().any(|s| s == "--series-s"));
@@ -359,7 +359,7 @@ mod tests {
         let mut launch = crate::Saved::default().launch(&p.repo, false);
         launch.game_dir = game;
         launch.args = vec!["--dlss".into(), "quality".into()];
-        assert_eq!(crate::game_command(&exe, &p, &launch).unwrap().get_args().next().unwrap(), "play");
+        assert_eq!(crate::game_command(&exe, &p, &launch, None).unwrap().get_args().next().unwrap(), "play");
         let root = exe.parent().unwrap().parent().unwrap().parent().unwrap();
         let source = std::fs::read_to_string(root.join("scripts/play-foxhound.ps1")).unwrap();
         let (defaults, options) = crate::script_preset::parse(&source).unwrap();
@@ -373,7 +373,7 @@ mod tests {
         let p = crate::Project { local_exe: Some(root.join("victory.exe").display().to_string()), ..p };
         let menu = scratch.join("victory").join("victory-settings.txt");
         for expected in ["quality", "balanced"] {
-            let mut cmd = crate::game_command(&exe, &p, &launch).unwrap();
+            let mut cmd = crate::game_command(&exe, &p, &launch, None).unwrap();
             assert_eq!(cmd.get_args().next().unwrap(), "play");
             let result = cmd.env("LOCALAPPDATA", &scratch).env("VICTORY_STREAMLINE_DIR", &sdk)
                 .env("VICTORY_DATA_DIR", scratch.join("save")).env("VICTORY_CACHE_DIR", scratch.join("cache")).output().unwrap();

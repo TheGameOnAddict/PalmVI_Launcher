@@ -73,6 +73,7 @@ struct Project {
 mod build_zip;
 mod rust_project;
 mod nvidia_rt;
+mod foxhound;
 #[cfg(windows)]
 mod nvidia_restart;
 mod agility;
@@ -215,6 +216,7 @@ struct NvidiaPreset { graphics: GraphicsSettings, baseline: bool }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct ProjectLaunch {
+    foxhound: foxhound::Overrides,
     #[cfg(windows)]
     input_options: input_tests::Options,
     framegen_startup: Option<nvidia_rt::FramegenStartup>,
@@ -332,6 +334,7 @@ impl Saved {
         let graphics = self.graphics_for(repo);
         Launch {
             controller: self.controller_for(settings).clone(),
+            foxhound: settings.map(|profile| profile.foxhound.clone()).unwrap_or_default(),
             original_f1_menu: self.original_f1_menu,
             framegen_startup: settings.and_then(|s| s.framegen_startup).unwrap_or(self.framegen_startup),
             game_dir: std::path::absolute(&self.game_dir).unwrap_or_else(|_| PathBuf::from(&self.game_dir)),
@@ -500,6 +503,7 @@ fn project_launch_overrides_are_independent_and_can_be_empty() {
 /// Shared state of the background job (download, build, play).
 #[derive(Default)]
 struct Job {
+    foxhound_priority: Option<String>,
     #[cfg(windows)]
     input_trial: input_tests::Session,
     presence: Option<discord::Presence>,
@@ -579,6 +583,7 @@ impl ProjectJobs {
 /// The warm-up and Play share it, so the warm-up fills the cache Play reads.
 #[derive(Clone)]
 struct Launch {
+    foxhound: foxhound::Overrides,
     framegen_startup: nvidia_rt::FramegenStartup,
     original_f1_menu: bool,
     controller: controller::Layout,
@@ -953,7 +958,7 @@ fn documented_scarlet_script(root: &Path) -> Option<&'static str> {
 
 /// Checks a cloned repo's Cargo.toml for a custom build profile (e.g. `diag`).
 fn detect_build_profile(repo_dir: &Path) -> &'static str {
-    if nvidia_rt::supported(repo_dir) || nvidia_rt::has_overlay_player(repo_dir) || documented_scarlet_script(repo_dir).is_some() { return "release"; }
+    if nvidia_rt::supported(repo_dir) || nvidia_rt::has_overlay_player(repo_dir) || foxhound::supported(repo_dir) || documented_scarlet_script(repo_dir).is_some() { return "release"; }
     let cargo_toml = repo_dir.join("Cargo.toml");
     if let Ok(text) = std::fs::read_to_string(&cargo_toml) {
         if text.contains("[profile.diag]") {
@@ -1594,7 +1599,29 @@ impl App {
             self.saved.refresh_repo_preset(&p)
         } else { Ok(None) };
         let settings = self.saved.project_launch.get(&project_key(&p.repo));
-        let launch = self.saved.launch(&p.repo, matches!(&script, Ok(Some((_, true)))));
+        let mut launch = self.saved.launch(&p.repo, matches!(&script, Ok(Some((_, true)))));
+        let launch_root = project_script_root(&p);
+        if foxhound::supported(&launch_root) {
+            launch.warm_first = !launch.foxhound.skip_shaders || !launch.foxhound.skip_pipelines;
+            launch.pipelines = !launch.foxhound.skip_pipelines;
+            launch.args = launch.program_args.clone();
+            let mut extra = launch.controller.launch_switches();
+            if let Some(switches) = settings.and_then(|profile| profile.switches.as_deref()) {
+                for (key, value) in foxhound::switch_overrides(&launch_root, switches) {
+                    extra.push_str(&format!("\n{key}={value}"));
+                }
+            }
+            if let Some(graphics) = settings.and_then(|profile| profile.graphics) {
+                if graphics.fix_8gb { extra.push_str("\nVICTORY_TEXTURE_DROP_MIPS=2\nVICTORY_NULL_COLOR=grey"); }
+                if graphics.bright_shadows { extra.push_str("\nVICTORY_AMBIENT=0.6"); }
+            } else {
+                launch.series_s = false;
+                launch.fullscreen = true;
+                launch.output = OutputResolution::Default;
+            }
+            launch.series_s = launch.foxhound.series_s(launch.series_s);
+            launch.extra = extra;
+        }
         if matches!(kind, Kind::Play(_) | Kind::Warm) {
             let mut job = job.lock().unwrap();
             job.log.report(concat!("PalmVI version: ", env!("CARGO_PKG_VERSION")));
@@ -1614,7 +1641,7 @@ impl App {
         let (ctx, repos) = (ctx.clone(), self.repos.clone());
         std::thread::spawn(move || {
             let r = match &kind {
-                Kind::Install => install(&job, &ctx, &p, updating),
+                Kind::Install => install(&job, &ctx, &p, updating, launch.foxhound.diagnostics),
                 Kind::ClearRenderCache => storage::clear_render_cache(&workspace(), &slug(&p.repo)).map_err(|e| e.to_string()),
                 Kind::ClearShaders => {
                     stage(&job, &ctx, "Clearing shader cache");
@@ -1631,7 +1658,7 @@ impl App {
                 Kind::Play(choice) => play(&job, &ctx, &p, &launch, choice),
                 Kind::Uninstall => uninstall(&job, &ctx, &p),
                 Kind::Warm => project_exe(&p).and_then(|exe| {
-                    let command = game_command(&exe, &p, &launch)?;
+                    let command = game_command(&exe, &p, &launch, Some(&job))?;
                     warm(&job, &ctx, &command, &launch)
                 }),
             };
@@ -1710,7 +1737,7 @@ fn stage(job: &Arc<Mutex<Job>>, ctx: &egui::Context, s: &str) {
 
 /// Downloads `p` (or its newest version) and builds it, once; it stays
 /// installed until the player updates it.
-fn install(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, updating: bool) -> Result<(), String> {
+fn install(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, updating: bool, diagnostics: bool) -> Result<(), String> {
     let target = target_dir(&p.repo);
     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     let install_lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -1743,7 +1770,7 @@ fn install(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, updating: bo
             .current_dir(&dir))?;
     }
     stage(job, ctx, "Building (the first time takes several minutes)");
-    build_project(job, ctx, p, &dir, &target)?;
+    build_project(job, ctx, p, &dir, &target, diagnostics)?;
     let mut c = tools::git();
     c.args(["rev-parse", "HEAD"]).current_dir(&dir);
     hide_window(&mut c);
@@ -1777,11 +1804,12 @@ fn cargo_artifacts(job: &Arc<Mutex<Job>>, ctx: &egui::Context, cargo: &mut Comma
     Ok(result)
 }
 
-fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &Path, target: &Path) -> Result<(), String> {
+fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &Path, target: &Path, diagnostics: bool) -> Result<(), String> {
     let workspace = cargo_workspace(dir)?;
     let metadata = rust_project::metadata(&workspace)?;
     let player_binary = rust_project::victory_binary(&workspace, &metadata, !p.custom);
-    let profile = if player_binary.is_some() { detect_build_profile(&workspace) } else { "release" };
+    let foxhound_diag = diagnostics && foxhound::supported(&workspace) && player_binary.is_some();
+    let profile = if foxhound_diag { "diag" } else if player_binary.is_some() { detect_build_profile(&workspace) } else { "release" };
     let has_lockfile = workspace.join("Cargo.lock").is_file();
     let mut cargo = tools::cargo();
     cargo.args(["build", "--profile", profile, "--target-dir"]);
@@ -1792,6 +1820,7 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
     cargo.current_dir(&workspace);
     if let Some(bin) = player_binary {
         cargo.args(["-p", "victory"]);
+        if foxhound_diag { cargo.args(["--features", "diagnostics"]); }
         let configure_agility = agility::compatible(&metadata) && agility::windows_10()?;
         let native_agility = configure_agility && agility::native_feature(&metadata);
         if bin != "victory" || native_agility || documented_scarlet_script(&workspace).is_some() {
@@ -1934,6 +1963,7 @@ fn project_exe(p: &Project) -> Result<PathBuf, String> {
 /// the mode, its data and cache folders, and the player's switches.
 fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
     let root = project_script_root(p);
+    let foxhound = foxhound::supported(&root);
     if let Some(program) = p.archive_program() {
         if let Some(directory) = program.parent() {
             c.current_dir(directory);
@@ -1957,16 +1987,16 @@ fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
         }
     }
     c.env("VICTORY_GAME_DIR", &l.game_dir);
-    if !l.use_script_defaults {
+    if !l.use_script_defaults && !foxhound {
         for (k, v) in detect_launch_env(&root) {
             c.env(&k, &v);
         }
     }
-    if l.series_s && (!l.scarlet_fps || l.graphics_override) {
+    if !foxhound && l.series_s && (!l.scarlet_fps || l.graphics_override) {
         c.env("VICTORY_OWN_UPSCALER", "1");
         c.env("VICTORY_RENDER_SCALE", format!("{:.2}", l.scale));
     }
-    if let Some(size) = l.output.dimensions() {
+    if let Some(size) = l.output.dimensions().filter(|_| !foxhound) {
         c.env("VICTORY_OUTPUT", size);
     }
     let ws = workspace();
@@ -1977,7 +2007,11 @@ fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             if k.starts_with("VICTORY_") {
-                c.env(k, v.trim());
+                if foxhound && k == "VICTORY_STREAMLINE_DIR" && !v.trim().is_empty() {
+                    c.env(k, root.join(v.trim()));
+                } else {
+                    c.env(k, v.trim());
+                }
             }
         }
     }
@@ -2106,12 +2140,22 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
     if files.is_empty() && !l.scarlet_fps {
         return Err("the game files were not found: choose their folder in Settings".into());
     }
-    let translate = if l.scarlett_shader_pass || l.scarlet_fps { None } else { victory_help(base, "translate") };
+    let foxhound = base.get_current_dir().is_some_and(foxhound::supported);
+    let translate = if l.scarlett_shader_pass || l.scarlet_fps || foxhound { None } else { victory_help(base, "translate") };
     let translate_cache = translate.as_deref().filter(|help| supports_flag(help, "--cache"));
     let mut commands = Vec::new();
     let mut shaders = child_command(base);
     let mut stamp = None;
-    if l.scarlet_fps {
+    let foxhound_wave32 = foxhound && !base.get_envs().any(|(key, _)| key == "VICTORY_HOST_WAVE")
+        && hardware::foxhound_wave32();
+    if foxhound {
+        if foxhound_wave32 {
+            shaders.env("VICTORY_HOST_WAVE", "32");
+        }
+        let archive = l.game_dir.join("shaders.rpf");
+        stamp = shader_stamp(&shaders, &archive);
+        shaders.arg("shaders").arg(&l.game_dir);
+    } else if l.scarlet_fps {
         shaders.arg("shaders").arg(&l.game_dir);
     } else if l.scarlett_shader_pass {
         let rpf = l.game_dir.join("shaders.rpf");
@@ -2136,7 +2180,9 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
         (inputs == expected && path.with_file_name("shaders").read_dir().is_ok_and(|mut entries| entries.next().is_some_and(|entry| entry.is_ok())))
             .then(|| summary.to_owned())
     });
-    let mut status = if let Some(summary) = cached {
+    let mut status = if foxhound && l.foxhound.skip_shaders {
+        "Shader translation disabled for this project".to_owned()
+    } else if let Some(summary) = cached {
         job.lock().unwrap().log.report(format!("Shader warm-up: cache current for this build and settings. Previous pass: {summary}"));
         format!("Shader cache current · {summary}")
     } else {
@@ -2144,8 +2190,9 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
         "Shader warm-up completed".to_owned()
     };
     if l.pipelines && !combined_pipelines {
-        if l.scarlet_fps {
+        if l.scarlet_fps || foxhound {
             let mut pipelines = child_command(base);
+            if foxhound_wave32 { pipelines.env("VICTORY_HOST_WAVE", "32"); }
             pipelines.arg("warm");
             commands.push(pipelines);
         } else if let Some(help) = victory_help(base, "warm") {
@@ -2244,7 +2291,7 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
 }
 
 /// Starts the installed build of `p`, warming its shaders first when the player asked for that.
-fn game_command(exe: &Path, p: &Project, l: &Launch) -> Result<Command, String> {
+fn game_command(exe: &Path, p: &Project, l: &Launch, job: Option<&JobHandle>) -> Result<Command, String> {
     let root = project_script_root(p);
     let packaged_overlay = (p.archive_exe.is_some() || (p.local_exe.is_some() && p.name.to_ascii_lowercase().contains("nvidia"))) && victory_help(&Command::new(exe), "play")
         .is_some_and(|help| ["--series-s", "--dlss", "--set", "--no-framegen-ready", "--res"].iter().all(|flag| supports_flag(&help, flag)));
@@ -2264,10 +2311,33 @@ fn game_command(exe: &Path, p: &Project, l: &Launch) -> Result<Command, String> 
     }
     let mut c = Command::new(exe);
     c.arg("run").arg(l.game_dir.join(EXE_NAME)).arg("--execute");
-    let explicit_console = l.args.iter().take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == "--console" || arg.starts_with("--console="));
-    if !explicit_console && (l.scarlet_fps || l.series_s || l.output != OutputResolution::Default) {
-        c.args(["--console", if l.series_s { "series-s" } else { "series-x" }]);
+    let runner_args: Vec<_> = l.args.iter().take_while(|arg| arg.as_str() != "--").collect();
+    let explicit_console = runner_args.iter().enumerate().find_map(|(index, arg)| {
+        arg.strip_prefix("--console=").or_else(|| (*arg == "--console")
+            .then(|| runner_args.get(index + 1).map_or("", |option| option.as_str())))
+    });
+    let foxhound = foxhound::supported(&root);
+    if foxhound {
+        foxhound::configure(&mut c, &root, l, explicit_console.map_or(l.foxhound.series_s(l.series_s), |mode| mode == "series-s"))?;
+        if let Some(job) = job {
+            let mut job = job.lock().unwrap();
+            job.log.report("Author defaults: standalone Foxhound launch settings applied.");
+            let changed = l.foxhound.changed();
+            if !changed.is_empty() { job.log.report(format!("Foxhound overrides: {}.", changed.join(", "))); }
+            if l.graphics_override { job.log.report("Foxhound: project Graphics overrides are active."); }
+            if !l.program_args.is_empty() { job.log.report("Foxhound: custom launch arguments are active."); }
+            if l.foxhound.diagnostics && exe.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("diag")) {
+                job.log.report("Foxhound: reinstall this project to build the selected diagnostics player.");
+            }
+            if matches!(l.foxhound.framegen.as_str(), "2" | "3" | "4") && !c.get_envs().any(|(key, value)| key == "VICTORY_FRAMEGEN" && value.is_some()) {
+                job.log.report("Foxhound: DLSS frame generation requires DLSS and a valid NVIDIA Streamline folder.");
+            }
+            job.foxhound_priority = Some(l.foxhound.priority.clone());
+        }
+    }
+    if explicit_console.is_none() && (foxhound || l.scarlet_fps || l.series_s || l.output != OutputResolution::Default) {
+        let series_s = if foxhound { l.foxhound.series_s(l.series_s) } else { l.series_s };
+        c.args(["--console", if series_s { "series-s" } else { "series-x" }]);
     }
     c.args(&l.args);
     victory_env(&mut c, p, l);
@@ -2331,7 +2401,7 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
         if l.warm_first { "on" } else { "off" },
         if l.warm_first && l.pipelines { "yes" } else { "no" },
     ));
-    let mut c = game_command(&exe, p, l)?;
+    let mut c = game_command(&exe, p, l, Some(job))?;
     c.env("PALMVI_F1_STYLE", if l.original_f1_menu { "original" } else { "palmvi" });
     let mut warm_base = l.warm_first.then(|| child_command(&c));
     #[cfg(windows)]
@@ -2393,6 +2463,8 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     stage(job, ctx, "Playing");
     #[cfg(windows)]
     let _prompt_folder = controller::prompts::for_session(&mut c, &l.game_dir, &l.controller, pad.as_ref(), job);
+    let foxhound_display = foxhound::native_display(&c);
+    let fullscreen = l.fullscreen && foxhound_display.is_none();
     {
         let mut job = job.lock().unwrap();
         job.log.command("Game launch", &c, true);
@@ -2412,7 +2484,11 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
             job.log.report(format!("Configured render scale: {:.0}%", l.scale * 100.0));
         }
         job.log.report(format!("Configured output resolution: {}", l.output.label()));
-        job.log.report(format!("Borderless fullscreen: {}", if l.fullscreen { "on" } else { "off" }));
+        if let Some(display) = foxhound_display {
+            job.log.report(format!("Foxhound display mode: {display}. Window mode is managed by Foxhound."));
+        } else {
+            job.log.report(format!("Borderless fullscreen: {}", if fullscreen { "on" } else { "off" }));
+        }
         let save_choice = match choice {
             saves::LaunchSave::Continue => "Continue",
             saves::LaunchSave::Fresh => "Start fresh",
@@ -2423,7 +2499,6 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
             job.log.report(format!("Save source: {source:?}"));
         }
     }
-    let fullscreen = l.fullscreen;
     let mut started = false;
     let result = run_game(job, ctx, &mut c, p, |pid| {
         started = true;
@@ -2487,6 +2562,21 @@ fn run_process<T>(
     #[cfg(windows)]
     let vehicle_trial = playing_repo.and_then(|_| input_tests::prepare_vehicle(job, c));
     let mut child = c.spawn().map_err(|e| format!("could not start {:?}: {e}", c.get_program()))?;
+    #[cfg(windows)]
+    if playing_repo.is_some() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS};
+        let priority = job.lock().unwrap().foxhound_priority.as_deref().and_then(|value| match value {
+            "above" => Some(ABOVE_NORMAL_PRIORITY_CLASS),
+            "high" => Some(HIGH_PRIORITY_CLASS),
+            _ => None,
+        });
+        if let Some(priority) = priority {
+            if unsafe { SetPriorityClass(child.as_raw_handle(), priority) } == 0 {
+                job.lock().unwrap().log.report(format!("Could not set Foxhound process priority: {}.", std::io::Error::last_os_error()));
+            }
+        }
+    }
     let session = playing_repo.and_then(|repo| {
         let job = job.lock().unwrap();
         job.play_stats.as_ref().map(|history| Arc::new(history.start_with_cutoff(project_key(repo), job.draw_cutoff)))
