@@ -4,10 +4,11 @@ use crate::saves::{self, LaunchSave};
 use crate::theme::{self, glyph, Look, Size};
 use crate::{slug, workspace, Project};
 use eframe::egui::{self, vec2, Ui};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     ThisBuild,
     OtherBuilds,
@@ -43,6 +44,7 @@ pub(crate) struct SavePicker {
     transfer_status: Option<Result<String, String>>,
     pending_delete: Option<(String, PathBuf)>,
     extra_roots: Vec<PathBuf>,
+    project_names: BTreeMap<String, String>,
 }
 
 impl SaveOption {
@@ -71,27 +73,60 @@ impl SavePicker {
         self.this_build.retain(|option| option.favorite_source.is_some());
         self.selected = 0;
     }
-    pub(super) fn with_roots(project: Project, extra_roots: Vec<PathBuf>) -> Self {
+
+    pub(super) fn refreshed(&mut self, next: Self) {
+        let selection = self.options().get(self.selected).map(|option| option.choice.clone());
+        let mut next = next;
+        next.settings_only = self.settings_only;
+        if self.managing {
+            next.manage();
+        }
+        next.tab = self.tab;
+        let options = next.options();
+        next.selected = selection
+            .and_then(|choice| options.iter().position(|option| option.choice == choice))
+            .unwrap_or_else(|| self.selected.min(options.len().saturating_sub(1)));
+        *self = next;
+    }
+
+    pub(super) fn scan_complete(&mut self) {
+        let count = self.this_build.len();
+        let message = match count {
+            0 => "No saves found for this project.".to_owned(),
+            1 => "Found 1 save for this project.".to_owned(),
+            _ => format!("Found {count} saves for this project."),
+        };
+        self.transfer_status = Some(Ok(message));
+    }
+
+    pub(super) fn with_roots(
+        project: Project,
+        extra_roots: Vec<PathBuf>,
+        project_names: BTreeMap<String, String>,
+    ) -> Self {
         let ws = workspace();
         let data = ws.join("data");
-        let project_data = data.join(slug(&project.repo));
+        let project_folder = slug(&project.repo);
+        let project_data = data.join(&project_folder);
         let checkpoint_root = ws.join("checkpoints");
         let current = saves::save_folder(&project_data);
-        let mut selected = usize::from(current.is_none());
-        let mut this_build = vec![
-            SaveOption {
+        let has_current = current.is_some();
+        let mut selected = 0;
+        let mut this_build = Vec::new();
+        if has_current {
+            this_build.push(SaveOption {
                 title: "Continue".into(),
                 detail: "Use this build’s active save folder.",
                 choice: LaunchSave::Continue,
                 favorite_source: current,
-            },
-            SaveOption {
-                title: "Start fresh".into(),
-                detail: "Begin a new game in a separate save profile.",
-                choice: LaunchSave::Fresh,
-                favorite_source: None,
-            },
-        ];
+            });
+        }
+        this_build.push(SaveOption {
+            title: "Start fresh".into(),
+            detail: "Begin a new game in a separate save profile.",
+            choice: LaunchSave::Fresh,
+            favorite_source: None,
+        });
         this_build.extend(
             saves::previous_saves(&project_data)
                 .into_iter()
@@ -107,14 +142,17 @@ impl SavePicker {
         let known: std::collections::BTreeSet<_> = this_build.iter().filter_map(|s| s.favorite_source.as_ref()?.canonicalize().ok()).collect();
         let local = saves::discover_external(roots);
         for (index, path) in local.iter().filter(|path| !known.contains(*path)).enumerate() {
-            if index == 0 && selected == 1 { selected = this_build.len(); }
+            if index == 0 && !has_current { selected = this_build.len(); }
             this_build.push(SaveOption::copy(format!("Found in build {}", index + 1), "Copies an existing save from this build’s files.", path.clone()));
         }
         let mut other_builds = Vec::new();
         for entry in fs::read_dir(&data).into_iter().flatten().flatten() {
-            if entry.path() != project_data {
+            let folder = entry.file_name();
+            let folder = folder.to_string_lossy();
+            if !folder.eq_ignore_ascii_case(&project_folder) {
                 if let Some(path) = saves::save_folder(&entry.path()) {
-                    let name = entry.file_name().to_string_lossy().replacen('_', "/", 1);
+                    let name = project_names.get(&folder.to_ascii_lowercase()).cloned()
+                        .unwrap_or_else(|| folder.replacen('_', "/", 1));
                     other_builds.push(SaveOption::copy(
                         name,
                         "Copies this build’s active save and in-game settings.",
@@ -123,7 +161,7 @@ impl SavePicker {
                 }
             }
         }
-        other_builds.sort_by(|a, b| a.title.cmp(&b.title));
+        other_builds.sort_by_cached_key(|option| option.title.to_lowercase());
         if let Some(home) = std::env::var_os("LOCALAPPDATA") {
             let direct = PathBuf::from(home).join("victory").join("data");
             for (index, path) in saves::discover_external([direct]).into_iter().enumerate() {
@@ -154,6 +192,7 @@ impl SavePicker {
             settings_only:false,
             managing: false,
             extra_roots,
+            project_names,
             tab: Tab::ThisBuild,
             selected,
             this_build,
@@ -177,8 +216,15 @@ impl SavePicker {
         }
     }
     pub(super) fn selection_name(&self)->String{
-        let list=match self.tab{Tab::ThisBuild=>&self.this_build,Tab::Favorites=>&self.favorites,Tab::OtherBuilds=>&self.other_builds};
-        list.get(self.selected).map(|s|s.title.clone()).unwrap_or_default()
+        self.options().get(self.selected).map(|s|s.title.clone()).unwrap_or_default()
+    }
+
+    fn options(&self) -> &[SaveOption] {
+        match self.tab {
+            Tab::ThisBuild => &self.this_build,
+            Tab::OtherBuilds => &self.other_builds,
+            Tab::Favorites => &self.favorites,
+        }
     }
 
     pub(super) fn show(
@@ -193,13 +239,14 @@ impl SavePicker {
 
     pub(super) fn contents(&mut self, ui: &mut Ui, ctx: &egui::Context, can_play: bool, screenshot_name: Option<&str>) -> Action {
             let screenshot = screenshot_name.is_some();
-            theme::caps(
-                ui,
-                screenshot_name.unwrap_or(&self.project.name),
-                11.5,
-                theme::lilac(),
-            );
-            if !self.managing { theme::title(ui, "Choose a save", 30.0, 540.0); }
+            if !self.managing {
+                theme::caps(ui, screenshot_name.unwrap_or(&self.project.name), 11.5, theme::lilac());
+                theme::title(ui, "Choose a save", 30.0, 540.0);
+            }
+            if screenshot {
+                self.pending_delete = None;
+                self.naming = None;
+            }
             if let Some((name, path)) = &self.pending_delete {
                 wrapped(
                     ui,
@@ -219,13 +266,9 @@ impl SavePicker {
                 if confirm {
                     match saves::delete_save(&workspace(), path) {
                         Ok(_) => {
-                            let tab = self.tab;
-                            let settings=self.settings_only;
-                            let managing = self.managing;
-                            *self = Self::with_roots(self.project.clone(), self.extra_roots.clone());
-                            self.settings_only=settings;
-                            if managing { self.manage(); }
-                            self.tab = tab;
+                            self.refreshed(Self::with_roots(
+                                self.project.clone(), self.extra_roots.clone(), self.project_names.clone(),
+                            ));
                             self.transfer_status = Some(Ok("Save moved to deleted-saves.".into()));
                         }
                         Err(error) => {
@@ -272,7 +315,7 @@ impl SavePicker {
                 }
             }
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (Tab::ThisBuild, "This build"),
                     (Tab::OtherBuilds, "Other builds"),
@@ -311,9 +354,15 @@ impl SavePicker {
                 ),
             };
             let mut selected = self.selected;
+            let screen_height = ctx.screen_rect().height();
+            let list_height = if self.managing {
+                (screen_height - 300.0).clamp(170.0, 650.0)
+            } else {
+                (screen_height * 0.29).clamp(110.0, 244.0)
+            };
             egui::ScrollArea::vertical()
-                .id_salt("save-list")
-                .max_height((ctx.screen_rect().height()*0.29).clamp(125.0,244.0))
+                .id_salt(("save-list", &self.project.repo, self.tab))
+                .max_height(list_height)
                 .show(ui, |ui| {
                     if options.is_empty() {
                         wrapped(ui, empty, theme::faint());
@@ -380,7 +429,7 @@ impl SavePicker {
                             );
                         }
                     }
-                    if (path.starts_with(workspace().join("data")) || path.starts_with(workspace().join("checkpoints"))) && theme::small(
+                    if self.managing && (path.starts_with(workspace().join("data")) || path.starts_with(workspace().join("checkpoints"))) && theme::small(
                         ui,
                         Look::Danger,
                         Some(glyph::DELETE),
@@ -400,7 +449,7 @@ impl SavePicker {
                     }
                 });
             }
-            if let Some(status) = &self.transfer_status {
+            if let Some(status) = self.transfer_status.as_ref().filter(|_| !screenshot) {
                 match status {
                     Ok(message) => wrapped(ui, message, theme::good()),
                     Err(error) => wrapped(ui, error, theme::bad()),
@@ -505,9 +554,10 @@ impl SavePicker {
 
 fn save_row(ui:&mut Ui,name:&str,detail:&str,selected:bool)->bool{
     let (r,b)=ui.allocate_exact_size(vec2(ui.available_width(),52.0),egui::Sense::click());
+    b.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, name));
     let accent=theme::lilac();
     let fill=if selected{theme::mix(theme::surface(),accent,0.10)}else{theme::raised()};
-    ui.painter().rect(r,8.0,fill,egui::Stroke::new(1.0_f32,if selected||b.hovered(){accent}else{theme::line()}));
+    ui.painter().rect(r,8.0,fill,egui::Stroke::new(1.0_f32,if selected||b.hovered()||b.has_focus(){accent}else{theme::line()}));
     let dot=r.left_center()+vec2(17.0,0.0);
     ui.painter().circle_stroke(dot,6.0,egui::Stroke::new(1.4_f32,if selected{accent}else{theme::muted()}));
     if selected{ui.painter().circle_filled(dot,3.0,accent);}
@@ -517,4 +567,41 @@ fn save_row(ui:&mut Ui,name:&str,detail:&str,selected:bool)->bool{
     ui.painter().galley(r.min+vec2(35.0,7.0),title,theme::white());
     ui.painter().galley(r.min+vec2(35.0,29.0),sub,theme::muted());
     b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescanning_keeps_the_selected_save_even_when_its_position_changes() {
+        let project = Project {
+            name: "Test project".into(),
+            repo: "https://example.invalid/save-picker-test".into(),
+            branch: None,
+            gpu: Vec::new(),
+            fps: None,
+            render: None,
+            verified: false,
+            summary: String::new(),
+            custom: true,
+            local_exe: None,
+            archive_exe: None,
+        };
+        let mut picker = SavePicker::with_roots(project.clone(), Vec::new(), BTreeMap::new());
+        let checkpoint = PathBuf::from("checkpoint");
+        picker.manage();
+        picker.favorites = vec![SaveOption::favorite("Checkpoint".into(), checkpoint.clone())];
+        picker.select(&LaunchSave::Copy(checkpoint.clone()));
+
+        let mut next = SavePicker::with_roots(project, Vec::new(), BTreeMap::new());
+        next.favorites = vec![
+            SaveOption::favorite("Another checkpoint".into(), PathBuf::from("new")),
+            SaveOption::favorite("Checkpoint".into(), checkpoint),
+        ];
+        picker.refreshed(next);
+        assert_eq!(picker.selected, 1);
+        assert_eq!(picker.selection_name(), "Checkpoint");
+        assert!(picker.managing);
+    }
 }

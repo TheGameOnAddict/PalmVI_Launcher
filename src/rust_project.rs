@@ -35,6 +35,10 @@ fn binaries(package: &Value) -> impl Iterator<Item = &str> {
 
 pub fn victory_binary<'a>(workspace: &Path, metadata: &'a Value, from_catalog: bool) -> Option<&'a str> {
     let packages = metadata["packages"].as_array()?;
+    if crate::darner::supported(workspace) {
+        return packages.iter().find(|pkg| pkg["name"] == "darner")
+            .and_then(|package| binaries(package).find(|name| *name == "darner"));
+    }
     if !(from_catalog || ["apps/victory", "crates/victory", "victory"]
             .iter()
             .any(|path| workspace.join(path).join("Cargo.toml").is_file())

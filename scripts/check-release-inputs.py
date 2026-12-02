@@ -16,6 +16,8 @@ LICENSE NOTICE
 tools/camera-action/camera_action.cpp tools/seat-probe/seat_probe.cpp
 tools/camera-action/camera_channel.hpp tools/camera-action/look_actions.hpp tools/camera-action/direct_view.cpp
 tools/camera-action/world_rotation.hpp
+tools/camera-action/mouse_smoothing.hpp
+data/palmvi_native_look.rs data/palmvi_native_look_callhook.rs
 fonts/BigShouldersDisplay-ExtraBold.ttf fonts/JosefinSans-Bold.ttf
 fonts/JosefinSans-SemiBold.ttf fonts/OFL-BigShouldersDisplay.txt fonts/OFL-JosefinSans.txt
 data/agility.c data/palmvi.rc data/palmvi.ico data/hardware-comparison.json

@@ -631,9 +631,15 @@ fn camera(ui: &mut Ui, layout: &mut PadLayout) {
     if ui.add(egui::Slider::new(&mut sensitivity, 0.05..=5.).text("Direct mouse sensitivity")).changed() {
         layout.direct_mouse_gain = Some(sensitivity);
     }
+    theme::toggle(ui, &mut layout.native_camera_update, "Native camera update",
+        "Uses Darner’s camera and vehicle detection method on compatible rebuilt players. Turn off to use PalmVI’s previous camera path.");
     ui.add(egui::Slider::new(&mut layout.direct_mouse_smoothing_ms, 0..=120)
         .text("Direct mouse smoothing").suffix(" ms"));
-    note(ui, "0 is immediate. Higher values spread movement across game ticks. Changes apply on the next launch. Hold F8 during hotwiring to position and hold the right stick with the mouse.");
+    ui.add_enabled_ui(layout.direct_mouse_smoothing_ms > 0, |ui| {
+        theme::toggle(ui, &mut layout.direct_mouse_dynamic_smoothing, "Dynamic smoothing",
+            "Smooths the start of a swipe more and catches up faster as you stop.");
+    });
+    note(ui, "Smoothing applies to the previous camera path. Changes apply on the next launch. Hold the middle mouse button during hotwiring to position the right stick.");
     ui.add_space(8.);
     egui::CollapsingHeader::new("Mouse settings for other players").show(ui, |ui| {
         ui.add(egui::Slider::new(&mut layout.sensitivity, 0.1..=5.).text("Mouse sensitivity"));

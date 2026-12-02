@@ -625,10 +625,10 @@ fn graphics_cutoff_controls_and_controller_buttons_are_reachable() {
     let mut h = Harness::new();
     h.size = vec2(1440.0, 1000.0);
     h.app.view = View::Settings;
-    h.app.studio.settings_tab = 1;
+    h.app.studio.settings_tab = SettingsPage::Graphics;
     h.settle();
     assert!(h.labels.contains_key("Automatic FPS cutoff"));
-    h.app.studio.settings_tab = 5;
+    h.app.studio.settings_tab = SettingsPage::Controls;
     h.settle();
     h.click("A");
     assert!(h.labels.contains_key("Select the button to swap with A."));
@@ -642,6 +642,86 @@ fn graphics_cutoff_controls_and_controller_buttons_are_reachable() {
     assert_eq!(h.app.saved.project_launch["example/ocean"].draw_cutoff, Some(180));
     h.click("Customize cutoff for this project");
     assert_eq!(h.app.saved.project_launch["example/ocean"].draw_cutoff, None);
+}
+
+#[test]
+fn settings_search_navigates_by_existing_terms_and_exits_for_updater() {
+    let mut h = Harness::new();
+    h.app.view = View::Settings;
+    h.settle();
+    h.click("Search settings…");
+    h.frame(vec![Event::Text("shader warm up".into())]);
+    h.settle();
+    assert!(h.labels.contains_key("Launch defaults"));
+    assert!(!h.labels.contains_key("Game files"));
+    h.click("Launch defaults");
+    assert_eq!(h.app.studio.settings_tab, SettingsPage::Launch);
+    assert!(h.labels.contains_key("Warm up shaders before playing"));
+    assert!(h.app.studio.settings_query.is_empty());
+
+    h.app.studio.settings_query = "something unknown".into();
+    h.settle();
+    assert!(h.labels.contains_key("No matching settings."));
+    h.app.open_launcher_updates(&h.ctx);
+    h.settle();
+    assert!(h.app.studio.settings_query.is_empty());
+    assert!(h.at("Launcher updates").y < h.at("PalmVI credits").y);
+}
+
+#[test]
+fn settings_controls_fit_at_the_minimum_window_size() {
+    let mut h = Harness::new();
+    h.size = vec2(960.0, 620.0);
+    h.app.view = View::Settings;
+    h.settle();
+    assert!(h.at("Choose folder").x < h.at("Find game files").x);
+    assert!(h.at("X:/Retail").y < h.at("Choose folder").y);
+    h.click("Discord");
+    assert_eq!(h.app.studio.settings_tab, SettingsPage::Discord);
+    assert!(h.labels.contains_key("Show gameplay on Discord"));
+    assert!(!h.labels.contains_key("Workspace background"));
+}
+
+#[test]
+fn library_and_discover_keep_independent_searches() {
+    let mut h = Harness::new();
+    let mut community = h.app.saved.custom[0].clone();
+    community.name = "Bay Project".into();
+    community.repo = "example/bay".into();
+    community.custom = false;
+    *h.app.projects.lock().unwrap() = Some(Ok(vec![community]));
+
+    h.app.search = "Ocean".into();
+    h.settle();
+    assert!(h.labels.contains_key("Ocean Drive"));
+    h.click("Discover");
+    assert!(h.labels.contains_key("Bay Project"));
+
+    h.app.studio.discover_search = "Unavailable match".into();
+    h.settle();
+    assert!(h.labels.contains_key("No matching community projects"));
+    h.click("Library");
+    assert!(h.labels.contains_key("Ocean Drive"));
+    assert_eq!(h.app.search, "Ocean");
+    h.click("Discover");
+    h.click("Reset Discover filters");
+    assert!(h.labels.contains_key("Bay Project"));
+    assert_eq!(h.app.search, "Ocean");
+}
+
+#[test]
+fn library_empty_state_clears_filters_and_compact_row_keeps_actions() {
+    let mut h = Harness::new();
+    h.size = vec2(960.0, 620.0);
+    h.app.studio.library_filter = 1;
+    h.settle();
+    assert!(h.labels.contains_key("No pinned projects"));
+    h.click("Show all Library projects");
+    assert!(h.labels.contains_key("AVG FPS"));
+    assert!(!h.labels.contains_key("LAST PLAYED"));
+    assert!(h.at("Installed").y > h.at("Ocean Drive").y);
+    h.click("Ocean Drive");
+    assert!(h.app.view == View::Projects);
 }
 
 #[test]
@@ -676,7 +756,7 @@ fn fps_column_sorts_measured_projects_and_profile_resets_one_average() {
 }
 
 #[test]
-fn profile_actions_and_stats_share_the_left_column_at_both_window_sizes() {
+fn compact_profile_header_groups_actions_and_stats_at_both_window_sizes() {
     let mut h = Harness::new();
     h.settle();
     h.click("Ocean Drive");
@@ -688,12 +768,16 @@ fn profile_actions_and_stats_share_the_left_column_at_both_window_sizes() {
         let fps = h.at("AVERAGE FPS");
         let time = h.at("PLAYTIME");
         let folder = h.at(&glyph::FOLDER.to_string());
-        assert!(play.y < fps.y && fps.y < update.y);
-        assert!(play.x > update.x && play.x < time.x + 50.0);
+        let warm = h.at("Warm shaders");
+        assert!(play.y < update.y && update.y < fps.y);
+        assert!((warm.y - update.y).abs() < 1.0 && warm.x > update.x);
         let title = h.at("Ocean Drive");
-        assert!(play.x < title.x && update.x < title.x && time.x < title.x);
-        assert!(h.at("SHADERS CACHED").x > time.x);
-        assert!(play.y < fps.y && fps.y < h.at("No pass recorded").y);
+        assert!(play.x < title.x && update.x < title.x);
+        let shaders = h.at("SHADERS CACHED");
+        let status = h.at("No pass recorded");
+        assert!(shaders.x > time.x && status.x > shaders.x);
+        assert!(fps.y < status.y && status.y - fps.y < 30.0);
+        assert!(h.at("Overview").y - play.y < 195.0);
         assert!((fps.y - time.y).abs() < 1.0 && fps.x < time.x);
         assert!(folder.x > update.x);
     }
@@ -708,6 +792,27 @@ fn save_manager_opens_from_the_top_navigation() {
     h.at("Save manager");
     h.at("Scan for saves");
     h.at("Import save ZIP");
+}
+
+#[test]
+fn overview_links_to_the_full_log_and_preserves_an_installation_override() {
+    let mut h = Harness::new();
+    let key = "example/ocean";
+    let cache = std::path::PathBuf::from("X:/Project cache");
+    h.app.saved.project_launch.insert(key.into(), crate::ProjectLaunch {
+        shader_cache: Some(cache.clone()),
+        ..Default::default()
+    });
+    let job = h.app.project_jobs.start(key, false, "Playing").unwrap();
+    job.lock().unwrap().log.push("Runtime fixture".into());
+    h.settle();
+    h.click("Ocean Drive");
+    assert!(h.labels.contains_key("Session activity"));
+    assert!(!h.labels.contains_key("Expand"));
+    assert_eq!(h.app.saved.project_launch[key].shader_cache.as_ref(), Some(&cache));
+    h.click("Open live logs");
+    assert!(h.labels.contains_key("Expand"));
+    assert!(!h.labels.contains_key("Session activity"));
 }
 
 #[test]

@@ -22,11 +22,13 @@ In **Global settings → Controls → Keycaps**, choose a keycap shape, font, we
 
 In **Controls → Mouse & keyboard → Bindings**, enable **On foot and driving** to use Walking and Driving schemes. By default, **[** and **]** cycle between them. The selector shows the active bindings for three seconds, then returns to the badge. Reinstall an existing compatible NVIDIA source build once to draw the indicator directly into the game frame. Other windowed and borderless players use the Windows overlay.
 
-PalmVI maps keyboard and mouse input inside compatible players. Reinstall a compatible source project with **Automatic** input selected to build the adapter. On supported builds, mouse motion controls the gameplay camera directly and vehicle-seat detection switches between Walking and Driving. Click the game to capture the mouse, press **Esc** to release it, and hold **F8** during hotwiring. The **[** and **]** shortcuts also work with automatic switching enabled. The prebuilt Neptune 1.0.2 player can use its fixed Walking layout with default bindings and vertical inversion off. For a build without a compatible mapper, choose **Controller** or use **Project native** if the project provides keyboard controls.
+PalmVI maps keyboard and mouse input inside compatible players. Reinstall a compatible source project with **Automatic** input selected to build the adapter. On supported builds, mouse motion controls the gameplay camera directly and vehicle-seat detection switches between Walking and Driving. Click the game to capture the mouse, press **Esc** to release it, and hold the **middle mouse button** during hotwiring. The **[** and **]** shortcuts also work with automatic switching enabled. The prebuilt Neptune 1.0.2 player can use its fixed Walking layout with default bindings and vertical inversion off. For a build without a compatible mapper, choose **Controller** or use **Project native** if the project provides keyboard controls.
+
+**Native camera update** uses Darner’s camera-update and vehicle-state methods on compatible source builds and the verified game revision. PalmVI still supplies your bindings, sensitivity, and capture controls. Switch off **Native camera update** in Controls to use PalmVI’s previous camera path.
 
 ## Your library
 
-Use the top bar to open Library, Saves, Discover, or Activity. Install or update projects directly from the Library. Pin frequently used builds and drag them into your preferred sidebar order, or right-click a pin and choose **Move up** or **Move down**. Browse recent projects in the sidebar or open Discover to find PortWatch projects. **Import Repo / ZIP** adds a Git repository or prebuilt Windows build.
+Use the top bar to open Library, Saves, Discover, or Activity. Install or update projects directly from the Library. Pin frequently used builds and drag them into your preferred sidebar order, or right-click a pin and choose **Move up** or **Move down**. Browse recent projects in the sidebar or open Discover to find BuildWatch projects. **Import Repo / ZIP** adds a Git repository or prebuilt Windows build.
 
 ![PalmVI Library showing example projects in sharing mode](docs/screenshots/library.png)
 
@@ -99,7 +101,7 @@ keeps the files under `deleted-saves` in its install folder for recovery.
 ## Launcher features
 
 - **Your system** opens from the sidebar or the hardware bars. CPU and GPU meters compare theoretical compute performance with the corresponding PS5 component. The white mark on each bar indicates 1×. The comparison works offline and uses the bundled model ratings in [hardware-comparison.json](data/hardware-comparison.json).
-- **Projects from PortWatch:** the list of public projects, live, with their reported frame rate, the graphics cards they were made for, and whether PortWatch has verified them.
+- **Projects from BuildWatch:** browse ranked public Git repositories with GPU labels, reported FPS, and verified or estimated results.
 - **Custom Git links:** add a Rust project with a Git clone URL from GitHub, GitLab, Codeberg, Gitea, or a self-hosted server. Install and Update fetch the project's Git submodules, including nested submodules.
 - **Rust workspaces:** PalmVI builds the workspace and starts its program from **Play**. Library-only workspaces show **Built**.
 - **ZIP builds:** choose **Import Repo/Zip → Import build ZIP…** to import a prebuilt Windows executable and its bundled files. PalmVI uses its normal game launch flow for `victory.exe`.
@@ -118,6 +120,7 @@ keeps the files under `deleted-saves` in its install folder for recovery.
 - **Project profiles** keep launch arguments, environment switches, and private notes for each build.
 - **My presets** sits beside the detected settings in each project’s **Launch settings**. Click a compatible preset card to review its settings, then choose **Use for this project**, or enter a name and choose **Save profile as preset** to keep a copy of your current settings. The **Presets** tab under **Activity** lets you create, edit, rename, import, export and delete presets, even before you install a project.
 - **Project scripts** supply launch defaults independently of your personal preset library. PalmVI reads supported literal settings from PowerShell scripts and recognizes supported Play CMD wrappers. Applying script settings exposes recognized Ray tracing, Probe rays and Hooks controls. You can save those choices as a personal preset.
+- PalmVI also applies the normal automatic hardware settings from supported Vice-Tay scripts and the supported build and launch settings from HotScarlett. PalmVI supplies the selected save and shader cache paths. Explicit project overrides take priority, and the launch report identifies the matched script settings.
 - **Build tracking:** see when you last ran a build and spot installs and updates you have yet to try.
 - **Sharing mode** replaces repo names and links with examples and hides private details such as paths, notes, and logs.
 - **Compatibility:** build forks with a nested Cargo workspace and use shader warm-up on Scarlett builds that provide the `shaders` command.
@@ -175,8 +178,9 @@ Code inherited from Mandyhub and third-party material retain their applicable co
 
 - Git submodule and build-tool setup improvements adapted from [VILauncher #13 by dazacode](https://github.com/dazacode/vilauncher/pull/13).
 - Project-specific Agility checksum handling was informed by [Louisreed’s fix in VILauncher #11](https://github.com/dazacode/vilauncher/pull/11).
+- The native camera update and vehicle state reader were adapted from [Darner by TrustNo1-Coder and contributors](https://codeberg.org/TrustNo1-Coder/Darner).
 
-PalmVI builds on the original Mandyhub launcher by **Zettrox**. Project list from [PortWatch](https://portwatch-vi.xyz). The projects are their authors' work, built on VIctory by Marvisak and its contributors.
+PalmVI builds on the original Mandyhub launcher by **Zettrox**. Discover project data comes from [BuildWatch](https://buildwatch.online/). The projects are their authors' work, built on VIctory by Marvisak and its contributors.
 
 - [ellion369](https://github.com/ellion369) designed and implemented the launcher redesign.
 - [TheGameOnAddict](https://github.com/TheGameOnAddict) maintains PalmVI and contributed its workspace, save tools, per-project settings, playtime and FPS tracking, compatibility fixes and updater.

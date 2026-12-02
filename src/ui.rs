@@ -5,7 +5,7 @@
 
 use crate::theme::{self, glyph, Look, Size, Stat};
 use crate::{default_workspace, parse_git_repo, project_installed, project_key, rust_install, search_drives, slides, tools, workspace};
-use crate::{AddRepo, App, GraphicsSettings, Kind, OutputResolution, Project, ProjectCheckFeedback, RepoState, View};
+use crate::{AddRepo, App, GraphicsSettings, Kind, OutputResolution, Project, ProjectCheckFeedback, ProjectLaunch, RepoState, View};
 use eframe::egui::{self, vec2, Align, Color32, Frame, Label, Layout, Margin, RichText, Sense, Stroke, Ui};
 use std::time::Duration;
 mod project_setup;
@@ -55,14 +55,23 @@ fn measured_averages(saved: &crate::Saved) -> std::collections::BTreeMap<String,
     else { saved.play_stats.draw_averages(|key| saved.draw_cutoff_for_key(key)) }
 }
 
-fn profile_stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, options: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), if options { Sense::click() } else { Sense::hover() });
+fn profile_stat_card(ui: &mut Ui, width: f32, label: &str, value: &str, options: bool, status: Option<(&str, Color32)>) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 45.0), if options { Sense::click() } else { Sense::hover() });
     let painter = ui.painter();
     painter.add(theme::glass_surface(rect, 11.0, theme::raised()));
     painter.rect_stroke(rect, 11.0, Stroke::new(1.0_f32, if options && response.hovered() { theme::pink() } else { theme::line() }));
     let left = rect.left() + 11.0;
     painter.text(egui::pos2(left, rect.top() + 7.0), egui::Align2::LEFT_TOP, label, theme::strong(9.5), theme::muted());
-    painter.text(egui::pos2(left, rect.bottom() - 5.0), egui::Align2::LEFT_BOTTOM, value, theme::strong(17.0), theme::white());
+    let value_rect = painter.text(egui::pos2(left, rect.bottom() - 5.0), egui::Align2::LEFT_BOTTOM, value, theme::strong(17.0), theme::white());
+    if let Some((label, color)) = status {
+        let right = rect.right() - 11.0;
+        let status_width = right - value_rect.right() - 10.0;
+        if status_width >= 12.0 {
+            let status = theme::one_line(ui, label, theme::strong(11.0), color, status_width);
+            let pos = egui::pos2(right - status.size().x, rect.bottom() - 7.0 - status.size().y);
+            painter.galley(pos, status, color);
+        }
+    }
     if options {
         let tip = egui::pos2(rect.right() - 14.0, rect.top() + 16.0);
         painter.add(egui::Shape::line(vec![tip - vec2(3.5, 3.5), tip, tip + vec2(3.5, -3.5)], Stroke::new(1.5_f32, theme::muted())));
@@ -234,18 +243,20 @@ fn short_stage(stage: &str) -> &'static str {
     }
 }
 
-fn shader_count(ui: &Ui, cache: std::path::PathBuf) -> Option<usize> {
+fn shader_count(ui: &Ui, cache: std::path::PathBuf, busy: bool) -> Option<usize> {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     let id = ui.make_persistent_id(("shader-count", &cache));
     let now = ui.input(|input| input.time);
-    let stored = ui.data(|data| data.get_temp::<(f64, Arc<AtomicUsize>)>(id));
-    let current = stored.as_ref().and_then(|(_, value)| {
+    let stored = ui.data(|data| data.get_temp::<(f64, Option<usize>, Arc<AtomicUsize>)>(id));
+    let ready = stored.as_ref().and_then(|(_, _, value)| {
         let count = value.load(Ordering::Relaxed);
         (count != usize::MAX).then_some(count)
     });
-    if stored.as_ref().is_none_or(|(last, _)| current.is_some() && now - *last > 10.0) {
+    let current = ready.or_else(|| stored.as_ref().and_then(|(_, previous, _)| *previous));
+    if busy { return current; }
+    if stored.as_ref().is_none_or(|(last, _, _)| ready.is_some() && now - *last > 10.0) {
         let result = Arc::new(AtomicUsize::new(usize::MAX));
-        ui.data_mut(|data| data.insert_temp(id, (now, Arc::clone(&result))));
+        ui.data_mut(|data| data.insert_temp(id, (now, current, Arc::clone(&result))));
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
             result.store(crate::shader_history::cached_count(&cache), Ordering::Relaxed);
@@ -265,7 +276,7 @@ fn installed_for_actions(p: &Project, state: Option<&RepoState>) -> bool {
 }
 
 impl App {
-    // PortWatch projects can belong to the library via a pin without a custom import.
+    // Discover projects can belong to the library via a pin without a custom import.
     fn can_remove_repo(&self, p: &Project) -> bool {
         (self.saved.custom.iter().any(|q| q.repo == p.repo) || self.saved.pinned.contains(&p.repo))
             && self.blocking_job(&p.repo, true).is_none()
@@ -397,7 +408,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt(("profile", &p.repo)).auto_shrink([false; 2]).show(ui, |ui| {
             ui.set_opacity(enter);
             let background = ui.painter().add(egui::Shape::Noop);
-            let header = Frame::none().inner_margin(20.0).show(ui, |ui| {
+            let header = Frame::none().inner_margin(Margin::symmetric(18.0, 14.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.page_header(ui, ctx, &p);
                 self.update_offer(ui, ctx, &p);
@@ -416,7 +427,7 @@ impl App {
     fn page_header(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Project) {
         let private = self.screenshot_projects.is_some();
         let name=self.display_name(p);
-        let source=if p.archive_exe.is_some(){"ZIP build"}else if p.local_exe.is_some(){"Local program"}else if p.verified{"Verified by PortWatch"}else{"Git repository"};
+        let source=if p.archive_exe.is_some(){"ZIP build"}else if p.local_exe.is_some(){"Local program"}else{"Git repository"};
 
         let st = match self.state_of(&p.repo) {
             Some(st) => st,
@@ -442,41 +453,49 @@ impl App {
         let now = ctx.input(|i| i.time);
 
         let width = ui.available_width();
-        let heading = if width < 695.0 { 30.0 } else { 46.0 };
-        let controls_width = 350.0_f32.min(width * 0.57);
-        let title_width = (width - controls_width - ui.spacing().item_spacing.x).max(0.0);
+        let heading = if width < 695.0 { 30.0 } else { 39.0 };
+        let controls_width = 294.0_f32.min(width * 0.49);
+        let title_gap = 18.0;
+        let title_width = (width - controls_width - title_gap).max(0.0);
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = title_gap;
             ui.allocate_ui_with_layout(vec2(controls_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 ui.set_width(controls_width);
                 let label=if this_job{short_stage(&stage)}else if installed{if victory||runnable{"Play project"}else{"Built"}}else{"Install project"};
                 let enabled=!running && if installed{runnable||(victory&&self.files_ok())}else{p.is_git()&&tools_ok};
                 if theme::button_ex(ui,Look::Primary,Size::Hero,Some(if installed{glyph::PLAY}else{glyph::DOWNLOAD}),label,enabled,this_job).clicked(){
                     if installed{self.request_play(ctx,p);}else{self.start(ctx,p.clone(),Kind::Install);}
                 }
-                self.profile_stat_cards(ui, p, can_warm);
-                ui.horizontal_wrapped(|ui| {
-                    if p.is_git()&&installed{
-                        let (label,look)=project_check_button(ctx,st.feedback,self.update_for(p).is_some(),now);
-                        let look = if look == Look::Ghost { Look::Secondary } else { look };
-                        if theme::small(ui,look,Some(glyph::SYNC),label,st.checking.is_none()&&!this_job).clicked(){self.check_repo(ctx,p,true);}
-                    }
-                    if can_warm {
-                        if theme::small(ui, Look::Secondary, Some(glyph::WARM), "Warm shaders", !running && self.files_ok()).clicked() {
+                if (p.is_git() && installed) || can_warm {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if p.is_git() && installed {
+                            let (label, look) = project_check_button(ctx, st.feedback, self.update_for(p).is_some(), now);
+                            let look = if look == Look::Ghost { Look::Secondary } else { look };
+                            if theme::small(ui, look, Some(glyph::SYNC), label, st.checking.is_none() && !this_job).clicked() {
+                                self.check_repo(ctx, p, true);
+                            }
+                        }
+                        if can_warm && theme::small(ui, Look::Secondary, Some(glyph::WARM), "Warm shaders", !running && self.files_ok()).clicked() {
                             self.start(ctx, p.clone(), Kind::Warm);
                         }
-                    }
-                });
-                if can_warm {
-                    self.shader_pass_status(ui, p, &st);
+                    });
                 }
             });
             ui.allocate_ui_with_layout(vec2(title_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.set_width(title_width);
-                theme::caps(ui,source,10.5,theme::muted());
-                theme::title(ui,&name,heading,ui.available_width());
+                let title = theme::one_line(ui, &name, theme::deco(heading), theme::white(), title_width);
+                let (title_rect, title_response) = ui.allocate_exact_size(title.size(), Sense::hover());
+                if title.elided { title_response.on_hover_text(&name); }
+                ui.painter().galley(title_rect.min, title, theme::white());
                 ui.horizontal_wrapped(|ui|{
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let (label,color)=self.project_status(p);
                     theme::dot(ui,color);note(ui,if installed&&label=="Available"{"Installed"}else{&label});
+                    note(ui,"·");
+                    note(ui,source);
                     if let Some(a)=&st.activity{
                         let update=if a.new_install{a.updated_ago().replacen("Updated","Installed",1)}else{a.updated_ago()};
                         ui.label(RichText::new(update).small().color(theme::muted()));
@@ -519,13 +538,17 @@ impl App {
                 }
             });
         });
+        if installed {
+            ui.add_space(3.0);
+            self.profile_stat_cards(ui, p, &st, can_warm, running);
+        }
         if installed&&victory&&!self.files_ok(){if ui.button("Choose game files to play").clicked(){self.pick_game_folder();}}
         else if !installed&&!tools_ok{self.build_tools_status(ui,ctx);}
         else if running&&!this_job{note(ui,"Waiting for the current job to finish.");}
         else if installed&&!victory&&!runnable{note(ui,"This Rust workspace has no runnable binary.");}
     }
 
-    fn shader_pass_status(&self, ui: &mut Ui, p: &Project, state: &RepoState) {
+    fn shader_pass_status(&self, p: &Project, state: &RepoState) -> (&'static str, Color32, String) {
         use crate::shader_history::Outcome;
         let job = self.project_jobs.get(&p.repo).map(|j| j.lock().unwrap());
         let active = job.as_ref().filter(|j| j.running && j.stage.starts_with("Warming up"));
@@ -535,7 +558,7 @@ impl App {
         let last = job.as_ref().filter(|j| j.running).and_then(|j| j.last_warm.as_ref()).map(|pass| (pass, false))
             .or_else(|| state.last_warm.as_ref().map(|(pass, previous)| (pass, *previous)))
             .filter(|(pass, _)| pass.cache_root.as_ref().map_or(custom.is_none(), |root| root == cache));
-        let (label, color, tip) = if let Some(j) = active {
+        if let Some(j) = active {
             ("In progress", theme::pink(), j.stage.clone())
         } else if let Some((pass, previous)) = last {
             let (label, color) = if previous {
@@ -556,26 +579,20 @@ impl App {
             ("Cache present", theme::lilac(), "Shader cache entries are present on disk. PalmVI has no recorded warm-up result for this project.".into())
         } else {
             ("No pass recorded", theme::muted(), "Use Warm shaders to record a result for this project.".into())
-        };
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            theme::dot(ui, color);
-            ui.label(RichText::new(label).font(theme::strong(12.0)).color(color));
-        }).response.on_hover_text(tip);
+        }
     }
 
-    fn profile_stat_cards(&mut self, ui: &mut Ui, p: &Project, show_shaders: bool) {
+    fn profile_stat_cards(&mut self, ui: &mut Ui, p: &Project, state: &RepoState, show_shaders: bool, busy: bool) {
         let key = project_key(&p.repo);
         let stats = self.saved.play_stats.profile(&key);
         let avg = measured_averages(&self.saved).get(&key).copied();
         let fps = avg.map_or_else(|| "—".into(), |v| format!("{v:.1} FPS"));
         let playtime = stats.as_ref().map_or("0m", |s| s.playtime.as_str());
-        ui.add_space(3.0);
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let cards = if show_shaders { 3.0 } else { 2.0 };
             let card_width = (ui.available_width() - gap * (cards - 1.0)) / cards;
-            let card = profile_stat_card(ui, card_width, if self.saved.gameplay_samples_only {"GAMEPLAY FPS"} else {"AVERAGE FPS"}, &fps, true);
+            let card = profile_stat_card(ui, card_width, if self.saved.gameplay_samples_only {"GAMEPLAY FPS"} else {"AVERAGE FPS"}, &fps, true, None);
             let popup = ui.make_persistent_id(("fps-options", &key));
             if card.clicked() { ui.memory_mut(|m| m.toggle_popup(popup)); }
             egui::popup_below_widget(ui, popup, &card, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
@@ -595,13 +612,14 @@ impl App {
                     ui.memory_mut(|m| m.close_popup());
                 }
             });
-            profile_stat_card(ui, card_width, "PLAYTIME", playtime, false);
+            profile_stat_card(ui, card_width, "PLAYTIME", playtime, false, None);
             if show_shaders {
                 let cache = self.saved.project_launch.get(&key).and_then(|settings| settings.shader_cache.clone())
                     .unwrap_or_else(|| workspace().join("cache").join(crate::slug(&p.repo)));
-                let count = shader_count(ui, cache).map_or_else(|| "—".to_owned(), |count| count.to_string());
-                profile_stat_card(ui, card_width, "SHADERS CACHED", &count, false)
-                    .on_hover_text("Cached shader files on disk. Pipeline records are counted separately by the player.");
+                let count = shader_count(ui, cache, busy).map_or_else(|| "—".to_owned(), |count| count.to_string());
+                let (label, color, tip) = self.shader_pass_status(p, state);
+                profile_stat_card(ui, card_width, "SHADERS CACHED", &count, false, Some((label, color)))
+                    .on_hover_text(format!("{label}\n{tip}"));
             }
         });
         if let Some(stats) = stats.as_ref().filter(|s| s.playing) {
@@ -630,7 +648,7 @@ impl App {
         });
     }
 
-    /// Update, the figures from PortWatch, and what the project is.
+    /// Update, the figures from BuildWatch, and what the project is.
     fn update_offer(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Project) {
         let running = self.blocking_job(&p.repo, true).is_some();
         if let Some(remote) = self.update_for(p) {
@@ -658,8 +676,11 @@ impl App {
         let running=self.blocking_job(&p.repo,false).is_some();
         let install_blocked=self.blocking_job(&p.repo,true).is_some();
         if self.screenshot_projects.is_none() {
-            self.project_checklist(ui,ctx,p,installed,running);
-            self.project_storage(ui,ctx,p,running);
+            theme::card(ui, 16.0, |ui| {
+                self.project_checklist(ui,ctx,p,installed,running);
+            });
+            ui.add_space(8.0);
+            theme::card(ui, 16.0, |ui| self.project_storage(ui,ctx,p,running));
             ui.add_space(8.0);
         }
         let uses_shaders = installed && !p.runs_standalone();
@@ -668,11 +689,12 @@ impl App {
             let override_path = self.saved.project_launch.get(&key).and_then(|profile| profile.shader_cache.clone());
             theme::card(ui, 14.0, |ui| {
                 ui.strong("Shader cache folder");
-                note(ui, "Play and shader warm-up both use this folder. Choose the cache folder that contains shaders, or select the shaders folder itself.");
+                note(ui, "Play and warm-up use the same cache folder.");
                 if let Some(path) = &override_path { note(ui, &path.display().to_string()); }
                 else { note(ui, "Using PalmVI’s project cache"); }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!running, egui::Button::new("Choose shader cache folder")).clicked() {
+                    if theme::small(ui, Look::Secondary, Some(glyph::FOLDER), "Choose shader cache folder", !running)
+                        .on_hover_text("Select the cache root or the shaders folder inside it.").clicked() {
                         if let Some(mut path) = rfd::FileDialog::new().pick_folder() {
                             if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("shaders")) {
                                 if let Some(parent) = path.parent() { path = parent.to_owned(); }
@@ -680,7 +702,7 @@ impl App {
                             self.saved.project_launch.entry(key.clone()).or_default().shader_cache = Some(path);
                         }
                     }
-                    if override_path.is_some() && ui.add_enabled(!running, egui::Button::new("Use project cache")).clicked() {
+                    if override_path.is_some() && theme::small(ui, Look::Ghost, None, "Use project cache", !running).clicked() {
                         self.saved.project_launch.entry(key).or_default().shader_cache = None;
                     }
                 });
@@ -692,31 +714,34 @@ impl App {
         let clear = ui.make_persistent_id(("clear-project-shaders", root, &p.repo));
         let managed_install = installed && p.local_exe.is_none();
         if managed_install || uses_shaders || has_old_shaders {
-            ui.horizontal_wrapped(|ui| {
-                if uses_shaders && managed_install && theme::small(ui, Look::Ghost, Some(glyph::WARM), "Warm up shaders", !running && self.files_ok()).clicked() {
-                    self.start(ctx, p.clone(), Kind::Warm);
-                }
-                if (uses_shaders || has_old_shaders) && theme::small(ui, Look::Secondary, Some(glyph::DELETE), "Clear shader cache", !running).clicked() {
-                    ui.data_mut(|d| d.insert_temp(clear, true));
-                }
-                if managed_install {
-                    if p.is_git() && theme::small(ui, Look::Secondary, Some(glyph::REPAIR), "Reinstall", !install_blocked).clicked() {
-                        self.start(ctx, p.clone(), Kind::Install);
+            theme::card(ui, 16.0, |ui| {
+                ui.strong("Maintenance");
+                ui.horizontal_wrapped(|ui| {
+                    if uses_shaders && managed_install && theme::small(ui, Look::Ghost, Some(glyph::WARM), "Warm up shaders", !running && self.files_ok()).clicked() {
+                        self.start(ctx, p.clone(), Kind::Warm);
                     }
-                    if theme::small(ui, Look::Danger, Some(glyph::DELETE), "Uninstall", !running).clicked() {
-                        self.confirm_uninstall = Some(p.repo.clone());
+                    if (uses_shaders || has_old_shaders) && theme::small(ui, Look::Secondary, Some(glyph::DELETE), "Clear shader cache", !running).clicked() {
+                        ui.data_mut(|d| d.insert_temp(clear, true));
                     }
+                    if managed_install {
+                        if p.is_git() && theme::small(ui, Look::Secondary, Some(glyph::REPAIR), "Reinstall", !install_blocked).clicked() {
+                            self.start(ctx, p.clone(), Kind::Install);
+                        }
+                        if theme::small(ui, Look::Danger, Some(glyph::DELETE), "Uninstall", !running).clicked() {
+                            self.confirm_uninstall = Some(p.repo.clone());
+                        }
+                    }
+                });
+                if ui.data(|d| d.get_temp::<bool>(clear).unwrap_or_default()) {
+                    note(ui, "Clear this project’s PalmVI shader cache? Its shaders will rebuild during play or warm-up.");
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::small(ui, Look::Danger, None, "Clear shaders", !running).clicked() {
+                            ui.data_mut(|d| d.remove::<bool>(clear));
+                            self.start(ctx, p.clone(), Kind::ClearShaders);
+                        }
+                        if ui.button("Cancel").clicked() { ui.data_mut(|d| d.remove::<bool>(clear)); }
+                    });
                 }
-            });
-        }
-        if ui.data(|d| d.get_temp::<bool>(clear).unwrap_or_default()) {
-            note(ui, "Clear this project’s PalmVI shader cache? Its shaders will rebuild during play or warm-up.");
-            ui.horizontal_wrapped(|ui| {
-                if theme::small(ui, Look::Danger, None, "Clear shaders", !running).clicked() {
-                    ui.data_mut(|d| d.remove::<bool>(clear));
-                    self.start(ctx, p.clone(), Kind::ClearShaders);
-                }
-                if ui.button("Cancel").clicked() { ui.data_mut(|d| d.remove::<bool>(clear)); }
             });
         }
         if p.archive_exe.is_some(){return;}
@@ -735,13 +760,9 @@ impl App {
         }
 
         let tracker = self.projects.lock().unwrap();
-        let p = if p.custom {
-            let report = tracker.as_ref().and_then(|result| result.as_ref().ok())
-                .and_then(|list| list.iter().find(|q| q.repo.eq_ignore_ascii_case(&p.repo)
-                    && (p.branch.is_none() || q.branch == p.branch)));
-            let Some(report) = report else { return; };
-            report
-        } else { p };
+        let Some(p) = tracker.as_ref().and_then(|result| result.as_ref().ok())
+            .and_then(|list| list.iter().find(|q| project_key(&q.repo) == project_key(&p.repo)
+                && (p.branch.is_none() || q.branch == p.branch))) else { return; };
         ui.add_space(30.0);
         let gpu = gpu_text(&p.gpu);
         theme::stats(
@@ -751,10 +772,10 @@ impl App {
                     label: "Frame rate",
                     value: p.fps.map_or("Not reported".into(), |f| format!("{f:.0} fps")),
                     color: theme::white(),
-                    tip: Some("The average in game on the author's PC."),
+                    tip: Some("Frame rate reported by BuildWatch."),
                 },
                 Stat {
-                    label: "Rendering",
+                    label: "Graphics score",
                     value: p.render.map_or("Not reported".into(), |r| format!("{:.0}%", r * 100.0)),
                     color: theme::white(),
                     tip: None,
@@ -766,8 +787,8 @@ impl App {
                     tip: None,
                 },
                 Stat {
-                    label: "PortWatch",
-                    value: if p.verified { "Verified" } else { "Not verified" }.into(),
+                    label: "BuildWatch",
+                    value: if p.verified { "Verified" } else { "Estimated" }.into(),
                     color: if p.verified { theme::good() } else { theme::muted() },
                     tip: None,
                 },
@@ -824,26 +845,22 @@ impl App {
             1=>theme::card(ui,18.0,|ui|self.project_graphics_menu(ui,project)),
             2=>self.project_launch_card(ui,project),
             3=>theme::card(ui,18.0,|ui|self.activity(ui,&project.repo)),
-            5=>theme::card(ui,18.0,|ui|self.installation(ui,ctx,project)),
+            5=>{ self.installation(ui,ctx,project); }
             _=>{
                 self.quick_cards(ui,project);
                 if self.screenshot_projects.is_none(){
+                    ui.add_space(8.0);
+                    theme::card(ui, 14.0, |ui| self.session_summary(ui, project));
                     ui.add_space(8.0);
                     theme::card(ui, 12.0, |ui| {
                         egui::CollapsingHeader::new("Profile notes").id_salt(("notes", &project.repo))
                             .show(ui, |ui| self.project_notes(ui, project));
                     });
-                    ui.add_space(8.0);
-                    theme::card(ui,16.0,|ui|self.activity(ui,&project.repo));
                 }
             }
         }
         let key = project_key(&project.repo);
-        if self.saved.project_launch.get(&key).is_some_and(|launch| {
-            launch.foxhound == crate::foxhound::Overrides::default() && launch.args.is_none() && launch.switches.is_none() && launch.graphics.is_none() && launch.draw_cutoff.is_none() && launch.framegen_startup.is_none()
-                && launch.controller.is_none()
-                && !launch.pending_setup && !launch.nvidia_defaults_initialized && launch.notes.is_empty() && !launch.has_confirmed_preset() && launch.reviewed_script_revision.is_none()
-        }) {
+        if self.saved.project_launch.get(&key).is_some_and(|launch| *launch == ProjectLaunch::default()) {
             self.saved.project_launch.remove(&key);
         }
     }
@@ -916,13 +933,36 @@ impl App {
                 .margin(Margin::symmetric(14.0, 10.0)));
     }
 
+    fn session_summary(&mut self, ui: &mut Ui, project: &Project) {
+        let job = self.project_jobs.get(&project.repo).cloned();
+        let (stage, running, failed) = job.as_ref().map_or_else(
+            || (String::new(), false, false),
+            |job| {
+                let state = job.lock().unwrap();
+                (state.stage.clone(), state.running, state.failed)
+            },
+        );
+        let status = if stage.is_empty() { "No activity in this session" } else { &stage };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Session activity").font(theme::strong(16.0)).color(theme::white()));
+            theme::dot(ui, if failed { theme::bad() } else if running { theme::good() } else { theme::faint() });
+            note(ui, status);
+            let look = if failed { Look::Primary } else { Look::Secondary };
+            if theme::small(ui, look, None, "Open live logs", true).clicked() {
+                self.switch_tab(ui.ctx(), &project.repo, 3);
+            }
+            if let Some(job) = job.as_ref().filter(|job| job.lock().unwrap().can_stop_player()) {
+                Self::stop_button(ui, job);
+            }
+        });
+    }
+
     /// What the launcher is doing, and its log.
     fn activity(&mut self, ui: &mut Ui, repo: &str) {
-        let job = if self.job.lock().unwrap().running { self.job.clone() }
-            else { self.project_jobs.get(repo).unwrap_or(&self.job).clone() };
-        let (running, failed, stage, has_log, stoppable, warm_status) = {
+        let job = self.project_jobs.get(repo).unwrap_or(&self.job).clone();
+        let (running, failed, stage, has_log, lingering, warm_status) = {
             let j = job.lock().unwrap();
-            (j.running, j.failed, j.stage.clone(), !j.log.is_empty(), j.running && j.stoppable, j.warm_status.clone())
+            (j.running, j.failed, j.stage.clone(), !j.log.is_empty(), !j.running && j.can_stop_player(), j.warm_status.clone())
         };
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
             let (r,_)=ui.allocate_exact_size(vec2(18.0,18.0),Sense::hover());studio::widgets::pulse(ui.painter(),r.center(),theme::lilac());
@@ -934,11 +974,10 @@ impl App {
                         self.show_log = !self.show_log;
                     }
                 }
-                if stoppable && theme::small(ui, Look::Danger, Some(glyph::STOP), "Stop", true).clicked() {
-                    Self::stop_job(&job);
-                }
+                Self::stop_button(ui, &job);
             });
         });
+        if lingering { note(ui, "A player process is still running. Use Stop to close it."); }
         ui.horizontal(|ui| {
             if running && stage != "Playing" {
                 ui.add(egui::Spinner::new().size(12.0).color(theme::pink()));
@@ -981,6 +1020,7 @@ impl App {
                     if theme::small(ui, Look::Secondary, None, "Collapse", true).clicked() {
                         self.expanded_log = None;
                     }
+                    Self::stop_button(ui, job);
                 } else if theme::small(ui, Look::Secondary, None, "Expand", true).clicked() {
                     self.expanded_log = Some((job.clone(), ui.input(|i| i.time)));
                 }
@@ -1020,7 +1060,13 @@ impl App {
             None,
             "The folder with game_scarlett_master.exe from your own copy of the game. PalmVI never downloads game files.",
             |ui| {
-                ui.allocate_ui_with_layout(vec2(ui.available_width(), theme::CONTROL_H), Layout::right_to_left(Align::Center), |ui| {
+                if theme::field(ui, &mut self.saved.game_dir, "Paste the folder’s path", ui.available_width(), None).changed() {
+                    self.files.clear();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if theme::button(ui, Look::Secondary, Some(glyph::FOLDER), "Choose folder").clicked() {
+                        self.pick_game_folder();
+                    }
                     let label = if searching { "Searching drives" } else { "Find game files" };
                     if theme::button_ex(ui, Look::Ghost, Size::Normal, Some(glyph::SEARCH), label, !searching, searching).clicked() {
                         self.find_error = None;
@@ -1031,13 +1077,6 @@ impl App {
                             *slot.lock().unwrap() = Some(Some(r));
                             ctx.request_repaint();
                         });
-                    }
-                    if theme::button(ui, Look::Secondary, Some(glyph::FOLDER), "Choose folder").clicked() {
-                        self.pick_game_folder();
-                    }
-                    let w = ui.available_width();
-                    if theme::field(ui, &mut self.saved.game_dir, "Paste the folder's path", w, None).changed() {
-                        self.files.clear();
                     }
                 });
                 ui.add_space(10.0);
@@ -1146,7 +1185,7 @@ impl App {
             |ui| {
                 ui.add(Label::new(RichText::new(workspace().display().to_string()).font(theme::mono(12.5)).color(theme::blush())).truncate());
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if theme::button_ex(ui, Look::Secondary, Size::Normal, Some(glyph::FOLDER), "Change folder", !running, false).clicked() {
                         if let Some(d) = rfd::FileDialog::new().set_title("Where projects are downloaded and built").pick_folder() {
                             self.choose_install_dir(d.join("Mandyhub"));
@@ -1196,8 +1235,6 @@ impl App {
     }
 
     fn about_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        self.credits_card(ui);
-        ui.add_space(14.0);
         use crate::updater::{State, RELEASES};
         let busy = self.any_job_running();
         let card_start = ui.next_widget_position();
@@ -1247,12 +1284,15 @@ impl App {
         });
         let scroll = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("scroll-to-launcher-updates")));
         if scroll.unwrap_or(false) {
-            ui.scroll_to_rect(egui::Rect::from_two_pos(card_start, ui.next_widget_position()), Some(Align::BOTTOM));
+            ui.scroll_to_rect(egui::Rect::from_min_size(card_start, egui::Vec2::ZERO), Some(Align::TOP));
         }
+        ui.add_space(8.0);
+        self.credits_card(ui);
     }
 
     fn open_launcher_updates(&mut self, ctx: &egui::Context) {
-        self.studio.settings_tab = 4;
+        self.studio.settings_tab = studio::SettingsPage::Updates;
+        self.studio.settings_query.clear();
         self.view = View::Settings;
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("scroll-to-launcher-updates"), true));
     }
@@ -1261,7 +1301,7 @@ impl App {
         section(ui, "PalmVI credits", None, "", |ui| {
             wrapped(
                 ui,
-                "PalmVI grew out of Mandyhub by Zettrox. The project list comes from PortWatch. The projects are their authors' work, built on VIctory by Marvisak and its contributors.",
+                "PalmVI grew out of Mandyhub by Zettrox. Discover uses project data from BuildWatch. The projects are their authors' work, built on VIctory by Marvisak and its contributors.",
                 theme::blush(),
             );
             ui.horizontal_wrapped(|ui| {
@@ -1294,8 +1334,8 @@ impl App {
             wrapped(ui, "No game files are included or downloaded: you need your own copy of the game.", theme::faint());
             wrapped(ui, "Display type: Josefin Sans and Big Shoulders Display, under the SIL Open Font License.", theme::faint());
             ui.add_space(10.0);
-            if theme::button(ui, Look::Secondary, Some(glyph::OPEN), "Open portwatch-vi.xyz").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://portwatch-vi.xyz"));
+            if theme::button(ui, Look::Secondary, Some(glyph::OPEN), "Open BuildWatch").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(crate::BUILDWATCH_SITE));
             }
         });
     }
@@ -1325,7 +1365,10 @@ impl App {
             (key.trim().eq_ignore_ascii_case("VICTORY_DATA_DIR") && !value.is_empty())
                 .then(|| crate::project_script_root(&project).join(value))
         }).collect();
-        SavePicker::with_roots(project, roots)
+        let names = self.all_projects().into_iter().map(|source| {
+            (crate::slug(&source.repo).to_ascii_lowercase(), source.name)
+        }).collect();
+        SavePicker::with_roots(project, roots, names)
     }
 
     /// The open dialog, if any: add a repo, uninstall, or move the install folder.
@@ -1494,6 +1537,7 @@ impl App {
                     return;
                 }
                 let field = theme::field(ui, &mut add.link, "https://git.example.com/owner/project.git", w, Some(glyph::LINK));
+                note(ui, "Paste a clone URL from GitHub, Codeberg, or another Git host.");
                 if add.focus {
                     field.request_focus();
                     add.focus = false;
@@ -1611,19 +1655,32 @@ impl App {
         }
     }
 
-    /// Ends the running warm-up (its process and the workers it started).
-    fn stop_job(job: &crate::JobHandle) {
-        let pid = {
-            let mut j = job.lock().unwrap();
-            j.stopped = true;
-            j.pid
-        };
-        if let Some(pid) = pid {
-            let mut c = std::process::Command::new("taskkill");
-            c.args(["/PID", &pid.to_string(), "/T", "/F"]);
-            crate::hide_window(&mut c);
-            let _ = c.spawn();
+    fn stop_button(ui: &mut Ui, job: &crate::JobHandle) {
+        let enabled = job.lock().unwrap().can_stop_player();
+        if enabled { ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); }
+        let stop = theme::small(ui, Look::Danger, Some(glyph::STOP), "Stop", enabled);
+        #[cfg(windows)]
+        if stop.on_hover_text("Force close this project's player or shader warm-up").clicked() {
+            let mut state = job.lock().unwrap();
+            let mut requested = false;
+            let mut errors = Vec::new();
+            for process in state.player_processes.iter().filter(|process| process.is_running()) {
+                match process.stop() {
+                    Ok(()) => requested = true,
+                    Err(error) => errors.push(error),
+                }
+            }
+            if requested {
+                state.stopped = state.running;
+                state.log.push("Stop requested for this project's player processes.".into());
+            }
+            for error in errors {
+                state.log.push(format!("Could not stop the player process: {error}"));
+            }
+            ui.ctx().request_repaint();
         }
+        #[cfg(not(windows))]
+        let _ = stop;
     }
 
     fn open_add_repo(&mut self) {

@@ -15,4 +15,6 @@ cl /nologo /std:c++20 /EHsc /O2 /MT /I"%SDK%" "%~dp0check_camera.cpp" /Fe:check_
 check_camera.exe || exit /b 1
 cl /nologo /std:c++20 /EHsc /O2 /MT /I"%SDK%" "%~dp0check_direct_view.cpp" /Fe:check_direct_view.exe || exit /b 1
 check_direct_view.exe || exit /b 1
+cl /nologo /std:c++20 /EHsc /O2 /MT "%~dp0check_mouse_smoothing.cpp" /Fe:check_mouse_smoothing.exe || exit /b 1
+check_mouse_smoothing.exe || exit /b 1
 popd

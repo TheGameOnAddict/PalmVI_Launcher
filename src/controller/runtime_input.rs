@@ -42,6 +42,10 @@ pub(crate) fn supports_offline_host(executable: &Path) -> bool {
     detect_marker(executable, &[(b"PALMVI_OFFLINE_INPUT_HOST_V1", ())]).is_some()
 }
 
+pub(crate) fn supports_native_look(executable: &Path) -> bool {
+    detect_marker(executable, &[(b"PalmVI native camera ready (Darner camera-update and seat method).", ())]).is_some()
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Support {
     DirectSchemes,
@@ -191,6 +195,20 @@ fn prepare_existing(root: &Path) -> Result<Option<Edits>, String> {
         })? {
         edits.shared.push(buttons);
     }
+    let proc = "extern \"system\" fn window_proc(";
+    let locate = |s: &str| {
+        let start = s.find(proc)?;
+        let end = s[start..].find(") -> LRESULT {")? + start + ") -> LRESULT {".len();
+        ["hwnd:", "message:", "wparam:", "lparam:"]
+            .iter()
+            .all(|a| s[start..end].contains(a))
+            .then_some(end)
+    };
+    if let Some(cursor) = SourceEdit::insert(root, lifecycle, "// PalmVI captured camera cursor",
+        format!("\n{}\n", include_str!("../../data/palmvi_camera_cursor.rs")),
+        locate)? {
+        edits.shared.push(cursor);
+    }
     let Some(reader) = SourceEdit::insert(root, input, "// BEGIN PalmVI GameInput", block(), insert_at)? else {
         return Ok((!edits.shared.is_empty()).then_some(edits));
     };
@@ -207,20 +225,6 @@ fn prepare_existing(root: &Path) -> Result<Option<Edits>, String> {
         |s| s.find(inflate).map(|p| p + inflate.len()),
     )? {
         edits.shared.push(icons);
-    }
-    let proc = "extern \"system\" fn window_proc(";
-    let locate = |s: &str| {
-        let start = s.find(proc)?;
-        let end = s[start..].find(") -> LRESULT {")? + start + ") -> LRESULT {".len();
-        ["hwnd:", "message:", "wparam:", "lparam:"]
-            .iter()
-            .all(|a| s[start..end].contains(a))
-            .then_some(end)
-    };
-    if let Some(cursor) = SourceEdit::insert(root, lifecycle, "// PalmVI captured camera cursor",
-        format!("\n{}\n", include_str!("../../data/palmvi_camera_cursor.rs")),
-        |s| s.contains("wm::GetForegroundWindow").then(|| locate(s)).flatten())? {
-        edits.shared.push(cursor);
     }
     let Some(window) = SourceEdit::insert(root,lifecycle,"// PalmVI title window input",
         "\n// PalmVI title window input\nif super::gameinput::palmvi_native::message(hwnd,message,wparam,lparam) { return 1; }\n".into(),locate)?
@@ -567,6 +571,29 @@ fn main() {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "VICTORY_MOUSE" && v == Some("1.25".as_ref())));
+    }
+
+    #[test]
+    fn cursor_adapter_supports_windows_procedures_without_a_foreground_check() {
+        let fixture = tempfile::tempdir().unwrap();
+        let lifecycle = fixture.path().join("crates/victory-hle/src/modules/lifecycle.rs");
+        fs::create_dir_all(lifecycle.parent().unwrap()).unwrap();
+        let source = r#"extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    0
+}
+"#;
+        fs::write(&lifecycle, source).unwrap();
+        let mut edits = prepare_existing(fixture.path()).unwrap().unwrap();
+        let patched = fs::read_to_string(&lifecycle).unwrap();
+        assert!(patched.contains("PalmVI.CameraCursor.V1"));
+        assert!(patched.contains("palmvi_wm::GetForegroundWindow()"));
+        edits.restore().unwrap();
+        assert_eq!(fs::read_to_string(lifecycle).unwrap(), source);
     }
 
     #[test]

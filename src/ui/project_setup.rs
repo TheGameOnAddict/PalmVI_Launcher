@@ -109,7 +109,8 @@ struct Capabilities {
 }
 impl Capabilities {
     fn read(root: &Path, vendor: &str) -> Self {
-        let cli = read_small(root.join("apps/victory/src/main.rs"));
+        let darner = crate::darner::supported(root);
+        let cli = read_small(root.join(if darner { "apps/darner/src/main.rs" } else { "apps/victory/src/main.rs" }));
         let mut caps = Self {
             dlss: cli.contains("Command::GetDlss") || crate::nvidia_rt::supported(root),
             fsr: cli.contains("Command::GetFsr"),
@@ -159,7 +160,7 @@ impl Capabilities {
             }
         }
         let native = crate::nvidia_rt::supported(root);
-        caps.native = native || crate::nvidia_rt::has_overlay_player(root);
+        caps.native = darner || native || crate::nvidia_rt::has_overlay_player(root);
         if !caps.native {
             caps.run_defaults = crate::detect_launch_env(root).into_iter().collect();
         }
@@ -275,6 +276,7 @@ impl App {
         };
         let Some(here) = exe.parent() else { return };
         let root = crate::project_script_root(p);
+        let darner = crate::darner::supported(&root);
         for (available, kind, label, variable, shared, local, files) in [
             (
                 caps.dlss,
@@ -305,10 +307,13 @@ impl App {
             if kind == Kind::InstallFsr {
                 candidates.push(here.join("fidelityfx"));
             }
-            if let Some(path) = std::env::var_os(variable) {
+            let darner_variable = if kind == Kind::InstallFsr { "DARNER_FIDELITYFX_DIR" } else { "DARNER_STREAMLINE_DIR" };
+            if let Some(path) = std::env::var_os(if darner { darner_variable } else { variable }) {
                 candidates.push(path.into());
             }
-            if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+            if darner {
+                candidates.push(crate::darner::home(&p.repo).join(shared));
+            } else if let Some(path) = std::env::var_os("LOCALAPPDATA") {
                 candidates.push(PathBuf::from(path).join("victory").join(shared));
             }
             let ready = candidates

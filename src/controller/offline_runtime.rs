@@ -9,6 +9,7 @@ const TABLE: &str = "natives/1794606036.json";
 const MANIFEST: &str = "palmvi-input-manifest.json";
 const CAMERA_CHANNEL: &str = include_str!("../../tools/camera-action/camera_channel.hpp");
 const LOOK_ACTIONS: &str = include_str!("../../tools/camera-action/look_actions.hpp");
+const MOUSE_SMOOTHING: &str = include_str!("../../tools/camera-action/mouse_smoothing.hpp");
 const WORLD_ROTATION: &str = include_str!("../../tools/camera-action/world_rotation.hpp");
 const DIRECT_VIEW: &str = include_str!("../../tools/camera-action/direct_view.cpp");
 const SEAT_PROBE: &str = include_str!("../../tools/seat-probe/seat_probe.cpp");
@@ -77,7 +78,7 @@ fn unpack_sdk(scratch: &Path) -> Result<PathBuf, String> {
 }
 
 pub(super) fn view_variable() -> String {
-    let revision = hash(format!("{REV}{CAMERA_CHANNEL}{LOOK_ACTIONS}{WORLD_ROTATION}{DIRECT_VIEW}").as_bytes());
+    let revision = hash(format!("{REV}{CAMERA_CHANNEL}{LOOK_ACTIONS}{MOUSE_SMOOTHING}{WORLD_ROTATION}{DIRECT_VIEW}").as_bytes());
     format!("PALMVI_DIRECT_VIEW_{}", &revision[..16])
 }
 
@@ -92,6 +93,7 @@ pub(super) fn ensure_direct_view(host: &Path) -> Result<(), String> {
     fs::write(scratch.path().join("camera_channel.hpp"), CAMERA_CHANNEL).map_err(|e|e.to_string())?;
     fs::write(scratch.path().join("look_actions.hpp"), LOOK_ACTIONS).map_err(|e|e.to_string())?;
     fs::write(scratch.path().join("world_rotation.hpp"), WORLD_ROTATION).map_err(|e|e.to_string())?;
+    fs::write(scratch.path().join("mouse_smoothing.hpp"), MOUSE_SMOOTHING).map_err(|e| e.to_string())?;
     let cpp = format!("#define PALMVI_VIEW_VARIABLE L\"{variable}\"\n{DIRECT_VIEW}");
     compile_plugin(scratch.path(), &sdk, &dest, &cpp)
 }

@@ -44,6 +44,7 @@ struct Machine {
     cpu: Option<String>,
     ram_kib: Option<u64>,
     gpus: Vec<Adapter>,
+    nvidia_adapters: usize,
     desktop: bool,
 }
 
@@ -164,6 +165,7 @@ fn detect() -> Machine {
                 i += 1;
                 if let Ok(desc) = adapter.GetDesc1() {
                     if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                        if desc.VendorId == 0x10de { machine.nvidia_adapters += 1; }
                         let gpu = Adapter {
                             name: wide_name(&desc.Description),
                             vram_bytes: desc.DedicatedVideoMemory as u64,
@@ -198,7 +200,7 @@ fn detect() -> Machine {
 
 pub(crate) fn foxhound_wave32() -> bool {
     let machine = detect();
-    machine.gpus.iter().any(|gpu| gpu.vendor == 0x10de) || !machine.gpus.iter().any(|gpu| gpu.vendor == 0x1002)
+    machine.nvidia_adapters > 0 || !machine.gpus.iter().any(|gpu| gpu.vendor == 0x1002)
 }
 
 pub(crate) fn foxhound_vram_mb() -> Option<u64> {
@@ -207,6 +209,47 @@ pub(crate) fn foxhound_vram_mb() -> Option<u64> {
 
 pub(crate) fn foxhound_rtx50() -> bool {
     detect().gpus.iter().any(|gpu| gpu.vendor == 0x10de && gpu.name.to_ascii_lowercase().contains("rtx 50"))
+}
+
+pub(crate) fn vice_tay() -> crate::vice_tay::Hardware {
+    let machine = detect();
+    crate::vice_tay::Hardware {
+        nvidia_count: machine.nvidia_adapters,
+        nvidia_vram_bytes: machine.gpus.iter().find(|gpu| gpu.vendor == 0x10de)
+            .map(|gpu| gpu.vram_bytes),
+        physical_cores: physical_cores(),
+        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+    }
+}
+
+#[cfg(windows)]
+fn physical_cores() -> Option<usize> {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut length = 0;
+    unsafe { let _ = GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut length); }
+    if length == 0 { return None; }
+    let mut storage = vec![0usize; (length as usize).div_ceil(std::mem::size_of::<usize>())];
+    let records = storage.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, Some(records), &mut length).ok()?; }
+    if length as usize > std::mem::size_of_val(storage.as_slice()) { return None; }
+    // Windows returns consecutive records whose size is in each record's prefix.
+    let mut bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), length as usize) };
+    let mut count = 0;
+    while !bytes.is_empty() {
+        let size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        if size < 8 { return None; }
+        bytes = bytes.get(size..)?;
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
+#[cfg(not(windows))]
+fn physical_cores() -> Option<usize> {
+    None
 }
 
 #[derive(Default)]
@@ -253,7 +296,9 @@ impl Panel {
         let machine=self.machine.as_ref();
         let cpu=machine.and_then(|m|m.cpu.as_deref()).and_then(|n|rating(&data.cpus,n,None)).map(|r|r.tflops/data.ps5_cpu_tflops);
         let gpu=machine.filter(|m|m.desktop).and_then(|m|m.gpus.get(self.selected)).and_then(|g|rating(&data.gpus,&g.name,Some((g.vram_bytes as f64/1073741824.0).round() as u64))).map(|r|r.tflops/data.ps5_gpu_tflops);
-        let (rect,response)=ui.allocate_exact_size(egui::vec2(221.0,42.0),egui::Sense::click());
+        let width = ui.available_width().clamp(148.0, 221.0);
+        let bar_width = width - 121.0;
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(width,42.0),egui::Sense::click());
         let p=ui.painter();let left=rect.left()+8.0;
         if response.hovered() || response.has_focus() {
             p.rect(rect, 7.0, theme::raised(), egui::Stroke::new(1.0_f32, theme::lilac()));
@@ -261,14 +306,14 @@ impl Panel {
         for (i,(label,ratio,color)) in [("CPU",cpu,theme::good()),("GPU",gpu,egui::Color32::from_rgb(197,179,240))].into_iter().enumerate(){
             let y=rect.center().y-8.0+i as f32*16.0;
             p.text(egui::pos2(left,y),egui::Align2::LEFT_CENTER,label,theme::strong(10.5),theme::muted());
-            let bar=egui::Rect::from_min_size(egui::pos2(left+28.0,y-2.5),egui::vec2(100.0,5.0));
+            let bar=egui::Rect::from_min_size(egui::pos2(left+28.0,y-2.5),egui::vec2(bar_width,5.0));
             p.rect_filled(bar,2.5,theme::raised());
             if let Some(v)=ratio{p.rect_filled(egui::Rect::from_min_size(bar.min,egui::vec2(bar.width()*(v/data.meter_limit()).clamp(0.0,1.0),5.0)),2.5,color);}
             let x=bar.left()+bar.width()/data.meter_limit();
             p.line_segment([egui::pos2(x,y-3.5),egui::pos2(x,y+3.5)],egui::Stroke::new(1.0_f32,theme::muted()));
-            p.text(egui::pos2(left+168.0,y),egui::Align2::RIGHT_CENTER,ratio.map_or_else(||"—".into(),|v|format!("{v:.2}×")),theme::strong(11.0),theme::white());
+            p.text(egui::pos2(left+68.0+bar_width,y),egui::Align2::RIGHT_CENTER,ratio.map_or_else(||"—".into(),|v|format!("{v:.2}×")),theme::strong(11.0),theme::white());
         }
-        p.text(egui::pos2(left+174.0,rect.center().y),egui::Align2::LEFT_CENTER,"vs PS5",theme::regular(11.0),theme::muted());
+        p.text(egui::pos2(left+74.0+bar_width,rect.center().y),egui::Align2::LEFT_CENTER,"vs PS5",theme::regular(11.0),theme::muted());
         response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ticks mark PS5 compute at 1×. Click for hardware details.").clicked()
     }
 

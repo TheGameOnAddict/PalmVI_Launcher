@@ -7,8 +7,13 @@ https://github.com/NitricAcidDev/VIctory-Omega-Fork/blob/98ceb3a366701a0f8c6786f
 It uses modpapi's published ScriptHook VI host ABI. PalmVI supplies the
 camera, seat-detection and indicator code.
 
+The native camera update and vehicle state reader are adapted from
+TrustNo1-Coder and Darner contributors (GPL-3.0-or-later):
+https://codeberg.org/TrustNo1-Coder/Darner/src/commit/a7d321b149a42af233d7487b9656e1b61d27857b/crates/darner-hle/src/mousehook.rs
+The compatibility trampoline also uses that revision's darner-loader callhook.
+
 It grew out of Mandyhub by Zettrox. ellion369 contributed the launcher
-redesign. PortWatch supplies the community project list. Each listed project
+redesign. BuildWatch supplies the community project list. Each listed project
 belongs to its own authors. PalmVI has no affiliation with game publishers.
 
 Using PalmVI

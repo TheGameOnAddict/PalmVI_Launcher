@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "look_actions.hpp"
+#include "mouse_smoothing.hpp"
 #include "world_rotation.hpp"
 #include <chrono>
 #include <cwchar>
@@ -54,15 +55,20 @@ struct AngleTrial {
     static constexpr float max_argument = .25f;
     bool enabled{};
     const char* missing{};
-    enum class Skip { capture, stale, baseline, context, camera, idle, fade, player, pose, neutral, gain };
+    enum class Skip { capture, stale, baseline, context, camera, idle, fade, player, pose, neutral, gain, scripted, snap };
     unsigned skip_mask{};
     unsigned sent{};
     std::optional<Words> last;
     DWORD last_tick{};
     DWORD last_live_report{};
     float smoothing_ms{};
-    std::array<float, 2> remaining{};
+    bool dynamic_smoothing{};
+    bool scripted_camera_supported{}, entering_script_supported{}, leaving_script_supported{}, vehicle_interior_supported{};
+    bool idle_look_supported{};
+    bool idle_look_reported{};
+    MouseSmoothing smoothing;
     std::optional<AnglePose> previous_pose;
+    std::optional<std::array<float, 2>> previous_target;
     std::optional<AngleRequest> pending;
     void bind() {
         const auto token = mapping_name(GetCurrentProcessId(), L"PALMVI_ANGLE_TRIAL_V1");
@@ -73,9 +79,18 @@ struct AngleTrial {
              "PLAYER_PED_ID", "IS_AIM_CAM_ACTIVE", "IS_PED_SITTING_IN_ANY_VEHICLE"})
             if (!shvi::native_exists(name)) { missing = name; return; }
         enabled = true;
-        wchar_t smoothing[8]{};
-        const auto length = GetEnvironmentVariableW(L"PALMVI_DIRECT_MOUSE_SMOOTHING_MS", smoothing, 8);
-        if (length > 0 && length < 8) smoothing_ms = std::clamp(static_cast<float>(std::wcstol(smoothing, nullptr, 10)), 0.f, 120.f);
+        wchar_t base[8]{};
+        const auto length = GetEnvironmentVariableW(L"PALMVI_DIRECT_MOUSE_SMOOTHING_MS", base, 8);
+        if (length > 0 && length < 8) smoothing_ms = std::clamp(static_cast<float>(std::wcstol(base, nullptr, 10)), 0.f, 120.f);
+        wchar_t dynamic[2]{};
+        dynamic_smoothing = GetEnvironmentVariableW(L"PALMVI_DYNAMIC_MOUSE_SMOOTHING", dynamic, 2) == 1
+            && dynamic[0] == L'1';
+        scripted_camera_supported = shvi::native_exists("IS_CINEMATIC_CAM_RENDERING");
+        entering_script_supported = shvi::native_exists("IS_INTERPOLATING_TO_SCRIPT_CAMS");
+        leaving_script_supported = shvi::native_exists("IS_INTERPOLATING_FROM_SCRIPT_CAMS");
+        vehicle_interior_supported = shvi::native_exists("IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING");
+        idle_look_supported = scripted_camera_supported && entering_script_supported && leaving_script_supported
+            && vehicle_interior_supported && shvi::native_exists("SET_CONTROL_VALUE_NEXT_FRAME");
     }
     void skip(Skip reason, const char* why) {
         const auto bit = 1u << static_cast<unsigned>(reason);
@@ -88,8 +103,10 @@ struct AngleTrial {
     void clear_samples() {
         last.reset();
         previous_pose.reset();
+        previous_target.reset();
         pending.reset();
-        remaining = {};
+        smoothing = {};
+        idle_look_reported = false;
     }
     void enter(float live_gain = 0.f) {
         clear_samples();
@@ -97,7 +114,8 @@ struct AngleTrial {
         skip_mask = 0;
         if (enabled && live_gain > 0.f) {
             char line[150];
-            std::snprintf(line, sizeof line, "PalmVI direct mouse: active with %.0f ms smoothing.", smoothing_ms);
+            std::snprintf(line, sizeof line, "PalmVI direct mouse: active with %.0f ms %s smoothing.",
+                          smoothing_ms, dynamic_smoothing && smoothing_ms > 0.f ? "dynamic" : "fixed");
             report(line);
         } else if (enabled) report("PalmVI angle trial: center the view behind the character and level it. Four requests per entry, 0.001 radians/count at sensitivity 1. Requested change from the observed pose is capped at 0.075 radians per axis, with absolute arguments capped at 0.25 radians. Actual camera response is unknown.");
         else if (missing) {
@@ -106,7 +124,14 @@ struct AngleTrial {
             report(line);
         } else report("PalmVI angle trial unavailable: launcher did not authorize this session for the tested game build.");
     }
+    bool scripted_camera() const {
+        return (scripted_camera_supported && game::CAM::IS_CINEMATIC_CAM_RENDERING())
+            || (entering_script_supported && game::CAM::IS_INTERPOLATING_TO_SCRIPT_CAMS())
+            || (leaving_script_supported && game::CAM::IS_INTERPOLATING_FROM_SCRIPT_CAMS())
+            || (vehicle_interior_supported && game::CAM::IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING());
+    }
     std::optional<AnglePose> read_pose() {
+        if (scripted_camera()) { skip(Skip::scripted, "the game is controlling a cinematic camera or transition"); return {}; }
         if (!game::CAM::IS_GAMEPLAY_CAM_RENDERING()) { skip(Skip::camera, "ordinary gameplay camera inactive"); return {}; }
         if (game::CAM::IS_CINEMATIC_IDLE_CAM_RENDERING()) { skip(Skip::idle, "cinematic idle camera active"); return {}; }
         if (!game::CAM::IS_SCREEN_FADED_IN()) { skip(Skip::fade, "screen fading or hidden"); return {}; }
@@ -125,6 +150,29 @@ struct AngleTrial {
         return AnglePose{player, game::CAM::IS_AIM_CAM_ACTIVE(), game::PED::IS_PED_SITTING_IN_ANY_VEHICLE(player),
                          heading, pitch, rotation.z, rotation.x};
     }
+    void wake_idle(const Words& sample, const Words& before) {
+        if (!idle_look_supported) return;
+        const auto dx = std::bit_cast<std::int32_t>(sample[4] - before[4]);
+        const auto dy = std::bit_cast<std::int32_t>(sample[5] - before[5]);
+        if ((!dx && !dy) || !game::CAM::IS_CINEMATIC_IDLE_CAM_RENDERING()
+            || !game::CAM::IS_SCREEN_FADED_IN()
+            || scripted_camera()) return;
+        const auto index = game::PLAYER::GET_PLAYER_INDEX();
+        if (index < 0 || index >= 32 || !game::PLAYER::IS_PLAYER_PLAYING(index)) return;
+        const auto player = game::PLAYER::PLAYER_PED_ID();
+        if (!player.lo && !player.hi) return;
+        // The ordinary input path can wake the idle camera. Leave the camera
+        // angles alone until the game returns control to its gameplay camera.
+        const auto stick = [](std::int32_t counts) {
+            return std::clamp(counts / 28.f, -.65f, .65f);
+        };
+        const bool x = dx && game::PAD::SET_CONTROL_VALUE_NEXT_FRAME(0, horizontal, stick(dx));
+        const bool y = dy && game::PAD::SET_CONTROL_VALUE_NEXT_FRAME(0, vertical, stick(dy));
+        if ((x || y) && !idle_look_reported) {
+            report("PalmVI direct mouse: sent look input while the cinematic idle camera is active.");
+            idle_look_reported = true;
+        }
+    }
     void step(const Words& sample, DWORD now, float live_gain = 0.f, float frame_ms = 0.f) {
         const bool live = live_gain > 0.f;
         if (!enabled || (!live && sent == limit && !pending)) return;
@@ -135,6 +183,7 @@ struct AngleTrial {
         last_tick = now;
         last = sample;
         const auto pose = read_pose();
+        if (pose) idle_look_reported = false;
         const bool prior_pose = previous_pose.has_value();
         const bool steady = continuous && prior_pose && pose && previous_pose->same_context(*pose);
         if (live && pose && (!prior_pose || !previous_pose->same_context(*pose))) {
@@ -142,14 +191,33 @@ struct AngleTrial {
             std::snprintf(line, sizeof line, "PalmVI continuous camera: gameplay context aiming=%d seated=%d", pose->aiming, pose->seated);
             report(line);
         }
+        if (live && steady) {
+            const auto target = previous_target.value_or(std::array{previous_pose->heading, previous_pose->pitch});
+            // A fast flick can legitimately jump to the last requested pose.
+            // Rebase only when the new relative pose is far from both baselines.
+            const bool yaw_snap = std::abs(yaw_delta_radians(previous_pose->heading, pose->heading)) > .78f
+                && std::abs(yaw_delta_radians(target[0], pose->heading)) > .78f;
+            const bool pitch_snap = std::abs(pose->pitch - previous_pose->pitch) > .52f
+                && std::abs(pose->pitch - target[1]) > .52f;
+            if (yaw_snap || pitch_snap) {
+                skip(Skip::snap, "camera jumped independently of mouse input; resetting look baseline");
+                previous_pose.reset();
+                previous_target.reset();
+                pending.reset();
+                smoothing = {};
+                return;
+            }
+        }
         previous_pose = pose;
+        previous_target.reset();
         if (!steady) {
+            if (live && continuous && !pose) wake_idle(sample, *before);
             if (pose) {
                 if (!continuous || !prior_pose) skip(Skip::baseline, "recording fresh capture and camera baseline");
                 else skip(Skip::context, "player, aim or seat state changed");
             }
             pending.reset();
-            remaining = {};
+            smoothing = {};
             return;
         }
         if (pending) {
@@ -171,23 +239,15 @@ struct AngleTrial {
         const auto dx = std::bit_cast<std::int32_t>(sample[4] - (*before)[4]);
         const auto dy = std::bit_cast<std::int32_t>(sample[5] - (*before)[5]);
         const float gain = std::bit_cast<float>(sample[6]);
-        if (!dx && !dy && (!live || remaining == std::array<float, 2>{})) return;
+        if (!dx && !dy && !live) return;
         if (!std::isfinite(gain) || gain <= 0.f) { skip(Skip::gain, "invalid sensitivity"); return; }
         if (live) {
             constexpr float pi = std::numbers::pi_v<float>;
             const float scale = std::min(gain, 5.f) * radians_per_count * live_gain;
-            std::array<float, 2> turn{dx * -scale, dy * -scale};
-            if (smoothing_ms > 0.f) {
-                const float fraction = -std::expm1(-std::clamp(frame_ms, .1f, 250.f) / smoothing_ms);
-                for (size_t axis = 0; axis < turn.size(); ++axis) {
-                    remaining[axis] += turn[axis];
-                    turn[axis] = std::abs(remaining[axis]) < .0001f ? remaining[axis] : remaining[axis] * fraction;
-                    remaining[axis] -= turn[axis];
-                }
-            }
+            const auto turn = smoothing.apply({dx * -scale, dy * -scale}, frame_ms, smoothing_ms, dynamic_smoothing);
             const float heading = yaw_delta_radians(0.f, pose->heading + turn[0]);
             const float pitch = std::clamp(pose->pitch + turn[1], -pi * .5f, pi * .5f);
-            if (pitch != pose->pitch + turn[1]) remaining[1] = 0.f;
+            if (pitch != pose->pitch + turn[1]) smoothing.remaining[1] = 0.f;
             if (heading == pose->heading && pitch == pose->pitch) return;
             if (sent == 0 || now - last_live_report >= 1000) {
                 last_live_report = now;
@@ -198,6 +258,7 @@ struct AngleTrial {
                 report(line);
             }
             ++sent;
+            previous_target = std::array{heading, pitch};
             game::CAM::_0x19A22EB794602C16(heading, pitch);
             return;
         }
@@ -254,7 +315,7 @@ void observe_minigame_context(const Words& sample, DWORD now) {
     if (state == previous) return;
     previous = state;
     char line[192];
-    std::snprintf(line, sizeof line, "PalmVI vehicle camera: F8=%d gameplay=%d cinematic=%d vehicle_interior=%d script_transition=%d",
+    std::snprintf(line, sizeof line, "PalmVI vehicle camera: hotwire=%d gameplay=%d cinematic=%d vehicle_interior=%d script_transition=%d",
                   state[0], state[1], state[2], state[3], state[4]);
     report(line);
 }
@@ -269,7 +330,7 @@ void compare(Words sample, DWORD now, float frame_ms) {
         if (selected == 0x102) report("Camera plugin applied Gameplay flick range.");
         if (selected == 0x103) report("GameInput mouse comparison. Gameplay look actions are off. For the aim test, hold the mouse still and aim near a character, then repeat facing an empty area.");
         if (selected == 0x104) report("Camera plugin applied Gameplay flick carry.");
-        if (selected == 0x109) report("PalmVI hotwiring: direct camera paused, mouse holds the mapped right stick while F8 is down.");
+        if (selected == 0x109) report("PalmVI hotwiring: direct camera paused while the middle mouse button is held.");
         if (selected == 0x105 || live_gain > 0.f) angle_trial.enter(live_gain);
         else if (method == 0x105 || live_gain_for(method) > 0.f) angle_trial.clear_samples();
         method = selected;

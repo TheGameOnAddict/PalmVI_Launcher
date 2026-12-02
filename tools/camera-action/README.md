@@ -3,9 +3,9 @@
 PalmVI selects direct mouse look automatically for Mouse & keyboard on compatible players with the verified Xbox title revision. Left-click inside the focused game to capture the mouse and press **Esc** to release it. **F9** also toggles capture. Live logs report when direct look is active.
 
 - **Direct mouse sensitivity** defaults to 1.5. An existing profile without a direct sensitivity uses half its old mouse sensitivity, matching the previous 50% test. Once edited, the direct sensitivity is applied as displayed.
-- **Direct mouse smoothing** defaults to 30 ms and can be set before launch. At 0 ms, movement applies immediately on the next gameplay tick. Higher values spread movement across ticks. With PalmVI's keyboard mappings active, hold F8 during hotwiring to position the right stick with the mouse. The stick stays at that position while the mouse is still. Release F8 to recenter it and return to direct mouse look.
+- **Direct mouse smoothing** defaults to 30 ms and can be set before launch. At 0 ms, movement applies immediately on the next gameplay tick. Higher values spread movement across ticks. With PalmVI's keyboard mappings active, hold the middle mouse button during hotwiring to position the right stick with the mouse. The stick stays at that position while the mouse is still. Release the button to recenter it and return to direct mouse look.
 
-While seated, Live logs report changes in the camera flags and mark when F8 is held. Those observations can help identify a hotwiring signal. Camera flags do not currently activate the fallback automatically.
+While seated, Live logs report changes in the camera flags and mark when the middle mouse button is held. Those observations can help identify a hotwiring signal. Camera flags do not currently activate the fallback automatically.
 
 Rebuild compatible players once for cursor hiding. PalmVI requests a hidden cursor only while it has captured the focused game window.
 

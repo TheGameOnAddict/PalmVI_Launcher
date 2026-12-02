@@ -24,6 +24,7 @@ impl App {
         let state = self.state_of(&project.repo);
         let installed = installed_for_actions(project, state.as_ref());
         let idle = self.blocking_job(&project.repo, true).is_none();
+        let darner = crate::darner::supported(&crate::project_script_root(project));
         let global = &self.saved.controller;
         let profile = self.saved.project_launch.entry(key.clone()).or_default();
         let mut view = profile.controller.as_ref().unwrap_or(global).clone();
@@ -55,12 +56,15 @@ impl App {
             if previous != view.mode {
                 profile.controller = Some(view.clone());
             }
+            if darner && view.uses_mapper() {
+                note(ui, "Darner reads your on-foot bindings from PalmVI. Darner handles mouse aim, vehicle detection, and driving controls.");
+            }
             map::pages(ui, view.mode)
         });
         let editable = idle && profile.controller.is_some();
         if installed && !project.runs_standalone() {
             #[cfg(windows)]
-            {
+            if !darner {
                 ui.add_space(8.);
                 self.input_diagnostics_card(ui, &project.repo, idle, view.mode);
             }

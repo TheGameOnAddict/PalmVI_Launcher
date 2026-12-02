@@ -16,6 +16,7 @@ bool targeting{};
 int player_index = 2, targeting_queries{};
 bool family_supported{};
 bool angle_supported{}, normal_camera{true}, player_present{true}, player_playing{true}, screen_visible{true}, seated{};
+bool cinematic_idle{}, cinematic_scripted{}, script_transition{};
 float relative_heading{}, relative_pitch{};
 std::vector<std::array<float, 2>> requests;
 std::vector<std::string> angle_logs;
@@ -54,7 +55,11 @@ std::uint64_t* invoke() {
     }
     else if (query == EngineHash("GET_GAMEPLAY_CAM_RELATIVE_HEADING")) slots[0] = shvi_f2u(relative_heading);
     else if (query == EngineHash("GET_GAMEPLAY_CAM_RELATIVE_PITCH")) slots[0] = shvi_f2u(relative_pitch);
-    else if (query == EngineHash("IS_CINEMATIC_IDLE_CAM_RENDERING")) {}
+    else if (query == EngineHash("IS_CINEMATIC_IDLE_CAM_RENDERING")) slots[0] = cinematic_idle;
+    else if (query == EngineHash("IS_CINEMATIC_CAM_RENDERING")) slots[0] = cinematic_scripted;
+    else if (query == EngineHash("IS_INTERPOLATING_TO_SCRIPT_CAMS")) slots[0] = script_transition;
+    else if (query == EngineHash("IS_INTERPOLATING_FROM_SCRIPT_CAMS")
+             || query == EngineHash("IS_CINEMATIC_FIRST_PERSON_VEHICLE_INTERIOR_CAM_RENDERING")) {}
     else if (query == EngineHash("SET_CONTROL_VALUE_NEXT_FRAME")) {
         control_values.push_back(shvi_u2f(args.at(2))); slots[0] = 1;
     }
@@ -301,6 +306,55 @@ int main() {
     w[7] = 0x109;
     frame(0); frame(40);
     assert(requests.size() == during_smoothing + 1 && control_values.size() == before_switch);
+    w[7] = 0x106;
+    cinematic_idle = true;
+    normal_camera = false;
+    frame(0);
+    frame(20);
+    assert(control_values.size() == before_switch + 1 && control_values.back() > 0.f);
+    assert(requests.size() == during_smoothing + 1);
+    cinematic_scripted = true;
+    frame(20);
+    cinematic_scripted = false;
+    script_transition = true;
+    frame(20);
+    assert(control_values.size() == before_switch + 1);
+    script_transition = false;
+    cinematic_idle = false;
+    normal_camera = true;
+    frame(0);
+    frame(20);
+    assert(requests.size() == during_smoothing + 2);
+    // Gameplay can still report as rendering while a scripted camera moves.
+    auto before_handoff = requests.size();
+    cinematic_scripted = true;
+    frame(80);
+    cinematic_scripted = false;
+    script_transition = true;
+    frame(80);
+    script_transition = false;
+    frame(80);
+    assert(requests.size() == before_handoff);
+    frame(0);
+    assert(requests.size() == before_handoff); // No queued motion on return.
+    frame(20);
+    assert(requests.size() == ++before_handoff);
+    relative_heading = 2.f;
+    frame(20);
+    frame(0);
+    assert(requests.size() == before_handoff); // Engine yaw snap clears the smoothing tail.
+    frame(20);
+    assert(requests.size() == ++before_handoff);
+    relative_pitch = -1.4f;
+    frame(20);
+    frame(0);
+    assert(requests.size() == before_handoff); // Engine pitch snap gets the same reset.
+    angle_trial.smoothing_ms = 0.f;
+    frame(1200);
+    assert(requests.size() == ++before_handoff);
+    relative_heading = requests.back()[0];
+    frame(10);
+    assert(requests.size() == before_handoff + 1); // A large mouse-authored turn stays responsive.
     assert(SetEnvironmentVariableW(angle_key, nullptr));
     std::puts("Gameplay switching and retired orbit protocol checks passed.");
 }

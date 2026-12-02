@@ -1,7 +1,7 @@
 //! The Windows source build of the NVIDIA fork has its own `play` entry point.
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -109,6 +109,26 @@ pub(super) fn fast_switches(script: &str) -> Result<BTreeMap<String, String>, St
     Ok(settings)
 }
 
+fn legacy_foxhound_menu(
+    root: &Path,
+    settings: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> Option<String> {
+    let source = std::fs::read_to_string(root.join("apps/victory/src/play.rs")).ok();
+    let home = if source.as_ref().is_none_or(|text| text.contains("victory_core::config::home_override()")) {
+        overrides
+            .get("VICTORY_HOME")
+            .or_else(|| settings.get("VICTORY_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("VICTORY_HOME").map(PathBuf::from))
+            .filter(|p| !p.as_os_str().is_empty())
+    } else {
+        None
+    }
+    .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("victory")))?;
+    std::fs::read_to_string(root.join(home).join("victory-settings.txt")).ok()
+}
+
 pub(super) fn command(
     exe: &Path,
     root: &Path,
@@ -142,12 +162,9 @@ pub(super) fn command(
             ws.join("cache").join(crate::slug(repo)),
         )
         .env("VICTORY_DATA_DIR", ws.join("data").join(crate::slug(repo)));
-    let has = |flag: &str| {
-        launch
-            .args
-            .iter()
-            .any(|arg| arg.split('=').next() == Some(flag))
-    };
+    let split = launch.args.iter().position(|arg| arg == "--").unwrap_or(launch.args.len());
+    let (runner_args, game_args) = launch.args.split_at(split);
+    let has = |flag: &str| runner_args.iter().any(|arg| arg.split('=').next() == Some(flag));
     if launch.series_s && !has("--series-s") && !has("--console") {
         cmd.arg("--series-s");
     }
@@ -166,9 +183,9 @@ pub(super) fn command(
     {
         cmd.env("VICTORY_STREAMLINE_DIR", sdk);
     }
-    // Native play supplies the script baseline before reading F1 choices. Only
-    // locally changed values belong in --set, which takes priority over F1.
-    let script_defaults = if launch.foxhound_defaults && has_overlay_player(root) {
+    // A fork's native player may use a different baseline than its PowerShell preset.
+    let foxhound = launch.foxhound_defaults && has_overlay_player(root);
+    let script_defaults = if foxhound {
         let source = std::fs::read_to_string(root.join("scripts/play-foxhound.ps1")).map_err(|e| e.to_string())?;
         crate::script_preset::parse(&source)?.0
     } else {
@@ -178,27 +195,16 @@ pub(super) fn command(
     for line in launch.extra.lines() {
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
-            if key.starts_with("VICTORY_") && defaults.get(key).copied() != Some(value.trim()) {
+            if key.starts_with("VICTORY_") {
                 settings.insert(key.into(), value.trim().into());
             }
         }
     }
-    if let Some(catalog) = crate::f1_menu::settings::installed(exe) {
-        let path = crate::f1_menu::settings::profile(repo);
-        let old = crate::f1_menu::settings::legacy(&catalog);
-        crate::f1_menu::settings::initialize(&path, old.as_deref())
-            .map_err(|e| format!("Preparing this project's F1 settings: {e}"))?;
-        cmd.env(crate::f1_menu::settings::PROFILE_ENV, &path);
-        let text = std::fs::read_to_string(path).map_err(|e|format!("Reading this project's F1 settings: {e}"))?;
-        let saved = crate::f1_menu::settings::values(&text);
-        // A saved F1 selection takes precedence over the profile baseline.
-        // An explicitly supplied --set argument below remains authoritative.
-        settings.retain(|k,_| !saved.contains_key(k.as_str()) || !catalog.settings.iter().any(|s|s.key==*k));
-    }
     // Normalize native --set overrides too, so warm-up sees exactly the same switches
     // and a selected save can still override VICTORY_DATA_DIR at the final launch step.
     let mut native_args = Vec::new();
-    let mut args = launch.args.iter();
+    let mut overrides = BTreeMap::new();
+    let mut args = runner_args.iter();
     while let Some(arg) = args.next() {
         if arg == "--console" || arg.starts_with("--console=") {
             let console = arg.strip_prefix("--console=").or_else(|| args.next().map(String::as_str));
@@ -229,11 +235,32 @@ pub(super) fn command(
             {
                 return Err(format!("Invalid VIctory switch name: {key}"));
             }
-            settings.insert(key.into(), value.into());
+            overrides.insert(key.into(), value.into());
         } else {
             native_args.push(arg.as_str());
         }
     }
+    let catalog = crate::f1_menu::settings::installed(exe);
+    let menu = if let Some(catalog) = &catalog {
+        let path = crate::f1_menu::settings::profile(repo);
+        let old = crate::f1_menu::settings::legacy(catalog);
+        crate::f1_menu::settings::initialize(&path, old.as_deref())
+            .map_err(|e| format!("Preparing this project's F1 settings: {e}"))?;
+        cmd.env(crate::f1_menu::settings::PROFILE_ENV, &path);
+        Some(std::fs::read_to_string(path).map_err(|e| format!("Reading this project's F1 settings: {e}"))?)
+    } else {
+        legacy_foxhound_menu(root, &settings, &overrides)
+    };
+    if let Some(text) = menu {
+        let saved = crate::f1_menu::settings::values(text.trim_start_matches('\u{feff}'));
+        settings.retain(|key, value| {
+            let defaults_to_menu = defaults.get(key.as_str()).copied() == Some(value.as_str())
+                || catalog.as_ref().map_or(true, |catalog| catalog.settings.iter().any(|row| row.key == *key));
+            !defaults_to_menu || !saved.contains_key(key.as_str())
+        });
+    }
+    // Explicit command-line --set remains the last word.
+    settings.extend(overrides);
     for (key, value) in settings {
         cmd.env(&key, &value); // Also applied to the separate warm-up commands.
         if !matches!(
@@ -249,10 +276,10 @@ pub(super) fn command(
             cmd.arg("--set").arg(format!("{key}={value}"));
         }
     }
-    if let Some(flag) = launch.framegen_startup.flag(root, exe, &launch.args) {
+    if let Some(flag) = launch.framegen_startup.flag(root, exe, runner_args) {
         cmd.arg(flag);
     }
-    cmd.args(native_args);
+    cmd.args(native_args).args(game_args);
     Ok(cmd)
 }
 
@@ -339,6 +366,83 @@ mod tests {
                 .collect();
             assert_eq!(timers, [expected]);
         }
+    }
+
+    #[test]
+    fn imported_foxhound_baseline_fills_gaps_and_leaves_saved_f1_choices_in_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("custom-home");
+        for folder in [root.join("scripts"), root.join("apps/victory/src"), home.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(root.join("Get-NVIDIA-DLSS.cmd"), []).unwrap();
+        std::fs::write(
+            root.join("scripts/play-foxhound.ps1"),
+            "$settings = @{\nVICTORY_TEXTURE_STAGE_MS = '32'\nVICTORY_AMBIENT = '0.8'\n}",
+        ).unwrap();
+        std::fs::write(
+            root.join("apps/victory/src/play.rs"),
+            "victory_core::config::home_override();",
+        ).unwrap();
+        let exe = root.join("victory.exe");
+        let mut launch = crate::Saved::default().launch("local/foxhound-parity-test", false);
+        launch.foxhound_defaults = true;
+        launch.extra = "VICTORY_HOME=custom-home\nVICTORY_TEXTURE_STAGE_MS=32\nVICTORY_AMBIENT=0.8".into();
+        let value = |cmd: &Command, key: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+
+        let cmd = command(&exe, root, "local/foxhound-parity-test", &launch).unwrap();
+        assert_eq!(value(&cmd, "VICTORY_TEXTURE_STAGE_MS").as_deref(), Some("32"));
+        assert!(cmd.get_args().any(|arg| arg == "VICTORY_TEXTURE_STAGE_MS=32"));
+        assert_eq!(value(&cmd, "VICTORY_AMBIENT").as_deref(), Some("0.8"));
+
+        std::fs::write(home.join("victory-settings.txt"), "VICTORY_AMBIENT=0.5\n").unwrap();
+        let cmd = command(&exe, root, "local/foxhound-parity-test", &launch).unwrap();
+        assert_eq!(value(&cmd, "VICTORY_AMBIENT"), None);
+        assert!(!cmd.get_args().any(|arg| arg == "VICTORY_AMBIENT=0.8"));
+
+        launch.foxhound_defaults = false;
+        let cmd = command(&exe, root, "local/foxhound-parity-test", &launch).unwrap();
+        assert_eq!(value(&cmd, "VICTORY_AMBIENT"), None);
+
+        launch.args = vec!["--set=VICTORY_AMBIENT=0.4".into()];
+        let cmd = command(&exe, root, "local/foxhound-parity-test", &launch).unwrap();
+        assert_eq!(value(&cmd, "VICTORY_AMBIENT").as_deref(), Some("0.4"));
+        assert!(cmd.get_args().any(|arg| arg == "VICTORY_AMBIENT=0.4"));
+    }
+
+    #[test]
+    fn native_play_never_interprets_arguments_after_the_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = root.join("victory.exe");
+        let mut launch = crate::Saved::default().launch("local/overlay-test", false);
+        launch.series_s = true;
+        launch.output = OutputResolution::P2160;
+        launch.args = [
+            "--set=VICTORY_TEXTURE_STAGE_MS=24",
+            "--",
+            "--console",
+            "series-x",
+            "--res",
+            "forwarded resolution",
+            "--set",
+            "UNRECOGNIZED=1",
+        ].map(String::from).to_vec();
+
+        let cmd = command(&exe, root, "local/overlay-test", &launch).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let split = args.iter().position(|arg| *arg == "--").unwrap();
+        assert_eq!(args[split..], launch.args[1..]);
+        assert!(args[..split].contains(&"--series-s"));
+        assert!(args[..split].windows(2).any(|pair| pair == ["--res", "4k"]));
+        assert!(args[..split].windows(2).any(|pair| pair == ["--set", "VICTORY_TEXTURE_STAGE_MS=24"]));
+        assert!(!cmd.get_envs().any(|(key, _)| key == "UNRECOGNIZED"));
     }
 
     #[test]

@@ -35,6 +35,68 @@ fn global_warmup_and_play_share_the_launch_context() {
 }
 
 #[test]
+fn hotscarlett_uses_the_author_preset_and_retains_palmvi_paths_and_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    std::fs::write(root.join("Play-HotScarlett.cmd"), "fixture").unwrap();
+    std::fs::write(root.join("settings.example.txt"), "console=s\n").unwrap();
+    std::fs::write(root.join("scripts/hotscarlett.ps1"),
+        "$set = [ordered]@{\nVICTORY_GAME_DIR = $Game\nVICTORY_ASYNC_SUBMIT = '1'\n}\n").unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[profile.diagfast]\n").unwrap();
+    assert_eq!(detect_build_profile(root), "diagfast");
+    let p = Project {
+        name: "HotScarlett fixture".into(),
+        repo: "archive://hotscarlett-fixture".into(),
+        branch: None,
+        gpu: Vec::new(),
+        fps: None,
+        render: None,
+        verified: false,
+        summary: String::new(),
+        custom: true,
+        local_exe: Some(root.join("hotscarlett.exe").to_string_lossy().into()),
+        archive_exe: None,
+    };
+    let mut saved = Saved::default();
+    let overrides = saved.project_launch.entry(project_key(&p.repo)).or_default();
+    overrides.shader_cache = Some(root.join("custom shader cache"));
+    overrides.switches = Some("VICTORY_ASYNC_SUBMIT=0".into());
+    let launch = saved.launch(&p.repo, false);
+    let command = game_command(&root.join("hotscarlett.exe"), &p, &launch, None).unwrap();
+    let env = |key| command.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
+    assert_eq!(env("VICTORY_ASYNC_SUBMIT").unwrap(), "0");
+    assert_eq!(env("VICTORY_PROBE_RAYS").unwrap(), "1");
+    assert_eq!(env("VICTORY_CACHE_DIR").unwrap(), root.join("custom shader cache").as_os_str());
+    assert!(env("VICTORY_DATA_DIR").is_some());
+    assert!(command.get_args().any(|arg| arg == "series-s"));
+}
+
+#[test]
+#[ignore = "uses installed project script folders supplied by the caller"]
+fn installed_author_scripts_construct_managed_launches_without_executing_them() {
+    for (name, variable, known_key, expected_profile) in [
+        ("Vice-Tay", "PALMVI_VICE_TAY_FIXTURE", "VICTORY_PANEL", "diag"),
+        ("HotScarlett", "PALMVI_HOTSCARLETT_FIXTURE", "VICTORY_PIPELINE_BOOK", "diagfast"),
+    ] {
+        let root = PathBuf::from(std::env::var_os(variable).unwrap());
+        let player = root.join("fixture-not-a-player.exe");
+        let p = Project {
+            name: name.into(), repo: format!("archive://{name}-fixture"), branch: None, gpu: vec![],
+            fps: None, render: None, verified: false, summary: String::new(), custom: true,
+            local_exe: Some(player.to_string_lossy().into()), archive_exe: None,
+        };
+        let l = Saved::default().launch(&p.repo, false);
+        let command = game_command(&player, &p, &l, None).unwrap();
+        assert_eq!(command.get_current_dir(), Some(root.as_path()));
+        assert_eq!(detect_build_profile(&root), expected_profile);
+        assert!(command.get_envs().any(|(key, value)| key == known_key && value == Some("1".as_ref())));
+        assert!(command.get_envs().any(|(key, value)| key == "VICTORY_DATA_DIR" && value.is_some()));
+        assert!(command.get_args().any(|arg| arg == "--console"));
+    }
+}
+
+#[test]
 fn project_cache_folder_replaces_the_launch_switch_for_play_and_warmup() {
     let temp = tempfile::tempdir().unwrap();
     let p = Project { name: "Cache fixture".into(), repo: "local/cache-fixture".into(), branch: None,

@@ -35,7 +35,9 @@ pub struct Layout {
     pub virtual_bindings: BTreeMap<String, u8>,
     pub sensitivity: f32,
     pub direct_mouse_gain: Option<f32>,
+    pub native_camera_update: bool,
     pub direct_mouse_smoothing_ms: u32,
+    pub direct_mouse_dynamic_smoothing: bool,
     pub experimental_mouse: bool,
     pub full_turn_speed: f32,
     pub slow_look_assist: f32,
@@ -70,7 +72,9 @@ impl Default for Layout {
             virtual_bindings: BTreeMap::new(),
             sensitivity: 3.0,
             direct_mouse_gain: None,
+            native_camera_update: true,
             direct_mouse_smoothing_ms: 30,
+            direct_mouse_dynamic_smoothing: false,
             experimental_mouse: true,
             full_turn_speed: 12000.,
             slow_look_assist: 0.20,
@@ -618,6 +622,7 @@ pub mod virtual_pad {
         const CAMERA_ACTIONS: &str = "PALMVI_CAMERA_ACTION_V1";
         cmd.env_remove(CAMERA_ACTIONS);
         cmd.env_remove(super::camera_actions::ANGLE_TRIAL);
+        cmd.env_remove(super::camera_actions::NATIVE_LOOK);
         cmd.env_remove(super::offline_runtime::view_variable());
         cmd.env_remove("PALMVI_COMPARE_MOUSE_CAMERAS");
         cmd.env_remove(runtime_input::MOUSE_TRIAL);
@@ -628,9 +633,12 @@ pub mod virtual_pad {
             trial.seat = trial.seat_override.unwrap_or(true);
             job.lock().unwrap().input_trial.options.seat = trial.seat;
         }
+        let native_supported = layout.native_camera_update && layout.uses_mapper() && !trial.camera
+            && runtime_input::supports_native_look(std::path::Path::new(cmd.get_program()));
         let direct_default = layout.uses_mapper()
             && !trial.mouse_only_startup
-            && super::camera_actions::supports_default_direct(cmd);
+            && super::camera_actions::supports_default_direct(cmd, native_supported);
+        let native_look = native_supported && direct_default;
         if direct_default {
             trial.camera = true;
             trial.camera_actions = true;
@@ -659,7 +667,9 @@ pub mod virtual_pad {
                 let mut random = [0u8; 16];
                 SystemRandom::new().fill(&mut random).map_err(|_| "Could not start a private camera session")?;
                 let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-                if trial.direct_view {
+                if native_look {
+                    super::camera_actions::configure_native(cmd, &token);
+                } else if trial.direct_view {
                     cmd.env(super::offline_runtime::view_variable(), &token)
                         .env("PALMVI_COMPARE_MOUSE_CAMERAS", "1");
                 } else {
@@ -673,14 +683,22 @@ pub mod virtual_pad {
                         cmd.env(runtime_input::MOUSE_TRIAL, &token)
                             .env(runtime_input::MOUSE_ONLY_STARTUP, &token);
                     }
-                    let angle_trial = super::camera_actions::configure_prebuilt(cmd, job, &token, direct_default)?;
-                    if angle_trial {
+                    let angle_trial = if native_look { true } else {
+                        super::camera_actions::configure_prebuilt(cmd, job, &token, direct_default)?
+                    };
+                    if angle_trial && !native_look {
                         cmd.env("PALMVI_DIRECT_MOUSE_SMOOTHING_MS", layout.direct_mouse_smoothing_ms.min(120).to_string());
+                        cmd.env("PALMVI_DYNAMIC_MOUSE_SMOOTHING", if layout.direct_mouse_dynamic_smoothing { "1" } else { "0" });
                     }
-                    job.lock().unwrap().log.report("Waiting for the gameplay camera plugin. Once it is ready, click inside the game to capture the mouse. Esc releases it.");
+                    job.lock().unwrap().log.report(if native_look {
+                        "Input: native camera update and vehicle state reader (Darner method). Click inside the game to capture. Esc releases."
+                    } else {
+                        "Waiting for the gameplay camera plugin. Once it is ready, click inside the game to capture the mouse. Esc releases it."
+                    });
                     let mut publisher = super::camera_actions::Publisher::new(token);
                     publisher.angle_trial = angle_trial;
-                    if trial.direct_view {
+                    publisher.native = native_look;
+                    if trial.direct_view && !native_look {
                         publisher.comparison = Some(if trial.mouse_only_startup {
                             super::camera_actions::LookMethod::Device
                         } else if angle_trial {
@@ -852,6 +870,12 @@ pub mod virtual_pad {
             let mut left_down = false;
             let mut ignore_left = false;
             let mut scheme=super::schemes::Carousel::new(layout.start_scheme);
+            let walking: [u8; CONTROLS.len()] =
+                std::array::from_fn(|i| layout.key_for(Scheme::Walking, i));
+            let driving: [u8; CONTROLS.len()] =
+                std::array::from_fn(|i| layout.key_for(Scheme::Driving, i));
+            let alternates: [u8; CONTROLS.len()] =
+                std::array::from_fn(|i| layout.alternate(i));
             let mut hud = super::scheme_hud::SessionHud::default();
             let mut player_drawing = false;
             while stop.recv_timeout(Duration::from_millis(if capture.is_some() {
@@ -945,7 +969,10 @@ pub mod virtual_pad {
                     }
                 }
                 if matches!(pad,Output::Direct(_)){continue;}
-                let binding=|i|layout.key_for(scheme.current,i);
+                let bindings = match scheme.current {
+                    Scheme::Walking => &walking,
+                    Scheme::Driving => &driving,
+                };
                 let window = if focused { hwnd } else { std::ptr::null_mut() };
                 if last_window != window {
                     capture.take();
@@ -965,7 +992,7 @@ pub mod virtual_pad {
 
                 let left = key_down(1);
                 let toggle = key_down(0x78) || !external_camera && key_down(0x77);
-                if external_camera && (!camera_ready || key_down(0x1b) || key_down(0x70) || key_down(i32::from(b'P'))) {
+                if external_camera && (key_down(0x1b) || key_down(0x70) || key_down(i32::from(b'P'))) {
                     // F1, P and Esc can open menus outside the camera plugin.
                     paused = true;
                 } else if toggle && !pause_down {
@@ -979,7 +1006,9 @@ pub mod virtual_pad {
                 pause_down = toggle;
                 left_down = left;
                 ignore_left &= left;
-                if paused {
+                // Remember a click made while the plugin starts, but wait for
+                // the handshake before locking the cursor or sending movement.
+                if paused || (external_camera && !camera_ready) {
                     if capture.take().is_some() {
                         pad.update(&PadReport::default(), None);
 
@@ -989,7 +1018,7 @@ pub mod virtual_pad {
                     if !external_camera || combined {
                         let held = std::array::from_fn(|i| {
                             let pressed = |key| key >= 8 && key_down(i32::from(key));
-                            pressed(binding(i)) || pressed(layout.alternate(i))
+                            pressed(bindings[i]) || pressed(alternates[i])
                         });
                         pad.update(&report(&layout, held, 0, 0), Some(([0, 0], &layout)));
                     }
@@ -1022,8 +1051,11 @@ pub mod virtual_pad {
                     capture.as_mut().unwrap().2.refresh_camera_cursor(now);
                 }
                 let (delta, wheel_delta, motion_source) = capture.as_mut().unwrap().1.delta(external_camera);
+                const HOTWIRE_BUTTON: u8 = 0x04; // VK_MBUTTON
+                let mut hotwire = false;
                 if let Output::Camera(camera) = &mut pad {
-                    camera.hotwire = combined && camera.angle_trial && key_down(0x77); // F8 while captured.
+                    hotwire = combined && camera.angle_trial && key_down(i32::from(HOTWIRE_BUTTON));
+                    camera.hotwire = hotwire;
                     camera.publish(delta, &layout);
                     if first_camera_motion && delta != [0, 0] {
                         first_camera_motion = false;
@@ -1032,8 +1064,9 @@ pub mod virtual_pad {
                     if !combined { continue; }
                 }
                 let mut held = std::array::from_fn(|i| {
-                    let pressed = |key| key != 0 && !(ignore_left && key == 1) && key_down(i32::from(key));
-                    pressed(binding(i)) || pressed(layout.alternate(i))
+                    let pressed = |key| key != 0 && !(ignore_left && key == 1)
+                        && !(hotwire && key == HOTWIRE_BUTTON) && key_down(i32::from(key));
+                    pressed(bindings[i]) || pressed(alternates[i])
                 });
                 if layout.mode == Mode::Universal {
                     if let Some(button) = wheel.button(now, wheel_delta) {

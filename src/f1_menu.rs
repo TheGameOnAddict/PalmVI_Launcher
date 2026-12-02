@@ -43,6 +43,7 @@ pub(crate) struct MenuEdit {
     panel: SourceEdit,
     clip: SourceEdit,
     profile: Option<SourceEdit>,
+    autosave: Option<SourceEdit>,
     legacy_restart: Option<SourceEdit>,
 }
 
@@ -55,24 +56,89 @@ impl MenuEdit {
         if let Some(profile) = self.profile.as_mut() {
             profile.restore()?;
         }
+        if let Some(autosave) = self.autosave.as_mut() { autosave.restore()?; }
         self.clip.restore()?;
         self.painter.restore()?;
         self.panel.restore()
     }
 }
 
+fn autosave_on_close(root: &Path, path: &str, guard: &str) -> Result<Option<SourceEdit>, String> {
+    const CLOSE: &str = "if vk == VK_F1 || (open && vk == VK_ESCAPE) {";
+    const MARKER: &str = "// PalmVI saves changed F1 settings when the menu closes";
+    let code = format!("\n{MARKER}\nif open && self.values != self.started && std::env::var_os(\"{guard}\").is_some() && !self.save() {{\n    self.changed = true;\n    continue;\n}}\n");
+    SourceEdit::insert(root, path, MARKER, code, |source| {
+        let (start, tail) = source.split_once(CLOSE)?;
+        (tail.trim_start().starts_with("crate::SETTINGS_MENU_OPEN.store(")
+            && !tail.contains(CLOSE) && source.contains("fn save(&mut self) -> bool")
+            && source.contains("self.values[i] == self.started[i]"))
+            .then_some(start.len() + CLOSE.len())
+    })
+}
+
+pub(crate) fn prepare_darner_autosave(root: &Path) -> Result<Option<SourceEdit>, String> {
+    const CLOSE: &str = "fn close_menu(&mut self) {";
+    const MARK: &str = "// PalmVI saves changed F1 settings when the menu closes";
+    let edit = SourceEdit::insert(root, "crates/darner-gpu/src/host/menu.rs", MARK,
+        format!("\n{MARK}\nif self.values != self.started && std::env::var_os(\"PALMVI_DARNER_SESSION\").is_some() && !self.save() {{\n    self.changed = true;\n    return;\n}}\n"), |source| {
+            let (start, tail) = source.split_once(CLOSE)?;
+            (tail.trim_start().starts_with("crate::SETTINGS_MENU_OPEN.store(false,")
+                && !tail.contains(CLOSE) && source.contains("fn save(&mut self) -> bool"))
+                .then_some(start.len() + CLOSE.len())
+        })?;
+    Ok(edit)
+}
+
+#[test]
+fn autosave_only_attaches_to_a_confirmed_f1_close_handler() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let path = root.join(MENU_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let source = "fn save(&mut self) -> bool { self.values[i] == self.started[i] }\nif vk == VK_F1 || (open && vk == VK_ESCAPE) { crate::SETTINGS_MENU_OPEN.store(!open); }";
+    std::fs::write(&path, source).unwrap();
+    let edit = autosave_on_close(root, MENU_FILE, settings::PROFILE_ENV).unwrap().unwrap();
+    let edited = std::fs::read_to_string(&path).unwrap();
+    assert!(edited.contains("if open && self.values != self.started"));
+    assert!(edited.find("!self.save()").unwrap() < edited.find("SETTINGS_MENU_OPEN.store").unwrap());
+    drop(edit);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
 fn scheme_presenter(root: &Path) -> Result<Vec<SourceEdit>, String> {
     const DRAW: &str = "pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {";
+    const INIT: &str = "Menu { started:";
+    const INIT_MARKERS: &[&str] = &[
+        "// PalmVI scheme HUD init 1",
+        "// PalmVI scheme HUD init 2",
+        "// PalmVI scheme HUD init 3",
+        "// PalmVI scheme HUD init 4",
+    ];
+    let path = root.join(MENU_FILE);
+    let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let constructors = source.matches(INIT).count();
+    if constructors == 0 || constructors > INIT_MARKERS.len() {
+        return Ok(Vec::new());
+    }
     let mut edits = Vec::new();
     for (anchor, mark, code) in [
         ("pub(super) struct Menu {", "// PalmVI scheme HUD field", "scheme_hud: Option<palmvi_scheme::Hud>,"),
-        ("Menu { started:", "// PalmVI scheme HUD init", "scheme_hud: palmvi_scheme::Hud::open(),"),
         (DRAW, "// PalmVI scheme HUD draw", "if let Some(hud) = &mut self.scheme_hud { hud.draw(host, list, back, width, height, format); }"),
     ] {
         let edit = SourceEdit::insert(root, MENU_FILE, mark, format!("\n{mark}\n{code}\n"), |s| {
             let (before, after) = s.split_once(anchor)?;
-            (!after.contains(anchor)).then_some(before.len() + anchor.strip_suffix(" started:").unwrap_or(anchor).len())
+            (!after.contains(anchor)).then_some(before.len() + anchor.len())
         })?;
+        let Some(edit) = edit else { return Ok(Vec::new()); };
+        edits.push(edit);
+    }
+    for &mark in &INIT_MARKERS[..constructors] {
+        // Each insertion breaks the literal anchor, so find the next unpatched
+        // constructor. The newer NVIDIA menu also constructs Menu in its tests.
+        let edit = SourceEdit::insert(root, MENU_FILE, mark,
+            format!("\n{mark}\nscheme_hud: palmvi_scheme::Hud::open(),\n"), |s| {
+                s.find(INIT).map(|at| at + "Menu {".len())
+            })?;
         let Some(edit) = edit else { return Ok(Vec::new()); };
         edits.push(edit);
     }
@@ -82,6 +148,22 @@ fn scheme_presenter(root: &Path) -> Result<Vec<SourceEdit>, String> {
         return Ok(edits);
     }
     Ok(Vec::new())
+}
+
+#[test]
+fn scheme_presenter_patches_the_live_menu_and_the_upstreams_test_menu() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join(MENU_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let source = "pub(super) struct Menu {\n}\nfn live() { Menu { started: 0 }; }\n#[test] fn sample() { let mut m = Menu { started: 0 }; }\npub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {\n}\n";
+    std::fs::write(&path, source).unwrap();
+    let edits = scheme_presenter(root).unwrap();
+    let patched = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(patched.matches("scheme_hud: palmvi_scheme::Hud::open(),").count(), 2);
+    assert!(patched.contains("PALMVI_HUD_VISIBLE_V1"));
+    drop(edits);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
 }
 
 const PLAY: &str = "apps/victory/src/play.rs";
@@ -172,6 +254,7 @@ pub(crate) fn prepare(workspace: &Path) -> Result<Option<MenuEdit>, String> {
         panel,
         clip,
         profile,
+        autosave: autosave_on_close(workspace, MENU_FILE, settings::PROFILE_ENV)?,
         legacy_restart: preserve_legacy_restart_choice(workspace)?,
     }))
 }

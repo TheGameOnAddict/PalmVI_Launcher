@@ -23,6 +23,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) const ANGLE_TRIAL: &str = "PALMVI_ANGLE_TRIAL_V1";
+pub(super) const NATIVE_LOOK: &str = "PALMVI_NATIVE_LOOK_V1";
 const ANGLE_TITLE_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993";
 
 fn title_executable(cmd: &Command) -> Result<std::path::PathBuf, String> {
@@ -78,9 +79,9 @@ pub(crate) fn configure_seat_host(cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn supports_default_direct(cmd: &Command) -> bool {
+pub(super) fn supports_default_direct(cmd: &Command, native: bool) -> bool {
     let player = Path::new(cmd.get_program());
-    runtime_input::supports_offline_host(player) && runtime_input::supports_pad_channel(player)
+    (native || runtime_input::supports_offline_host(player)) && runtime_input::supports_pad_channel(player)
         && title_executable(cmd).is_ok_and(|title| matches_title(&title, ANGLE_TITLE_SHA256).unwrap_or(false))
 }
 
@@ -115,7 +116,7 @@ pub(super) fn configure_prebuilt(cmd: &mut Command, job: &JobHandle, token: &str
         if options.mouse_only_startup {
             state.log.report("Keyboard and mouse only for this launch. Press F9 to capture the mouse. Check Live logs for the input method selected by the game.");
         } else if angle_trial {
-            state.log.report("Direct mouse look is ready. Click inside the game to capture; Esc releases. Hold F8 during hotwiring to position the right stick with the mouse.");
+            state.log.report("Direct mouse look is ready. Click inside the game to capture; Esc releases. Hold the middle mouse button during hotwiring to position the right stick.");
         } else {
             state.log.report("This title revision uses Gameplay look. F9 captures and Esc releases.");
         }
@@ -129,28 +130,42 @@ pub(super) fn configure_prebuilt(cmd: &mut Command, job: &JobHandle, token: &str
             ));
         }
     }
+    let switches: &[_] = if palmvi_host { &["VICTORY_MOUSE_CAPTURE=0"] } else {
+        &["VICTORY_OMEGA_TRAINER=1", "VICTORY_MOUSE_CAPTURE=0", "VICTORY_GAME_KEYBOARD=0"]
+    };
+    disable_player_capture(cmd, &args, switches);
+    if palmvi_host {
+        job.lock().unwrap().log.report("Camera test: PalmVI offline input host enabled. PalmVI supplies mouse movement directly to the camera plugin.");
+    } else {
+        job.lock().unwrap().log.report("Camera test: enabled Omega's installed plugin host and disabled its mouse capture and keyboard stand-in for this launch.");
+    }
+    Ok(angle_trial)
+}
+
+pub(super) fn configure_native(cmd: &mut Command, token: &str) {
+    let args: Vec<_> = cmd.get_args().map(OsStr::to_owned).collect();
+    disable_player_capture(cmd, &args, &[
+        "VICTORY_MOUSE_CAPTURE=0", "VICTORY_NATIVE_MOUSE=0", "VICTORY_MNK=0", "VICTORY_GAME_KEYBOARD=0",
+    ]);
+    cmd.env(NATIVE_LOOK, token);
+}
+
+fn disable_player_capture(cmd: &mut Command, args: &[OsString], switches: &[&str]) {
     if args.first().is_some_and(|s| s == "play") {
         // In Omega's native play command explicit --set options take precedence
         // over the saved F1 menu. Keep literal game arguments after the separator.
         let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
         let mut replacement = crate::child_command(cmd);
         replacement.args(&args[..end]);
-        if !palmvi_host { replacement.args(["--set", "VICTORY_OMEGA_TRAINER=1"]); }
-        replacement.args(["--set", "VICTORY_MOUSE_CAPTURE=0"]);
-        if !palmvi_host {
-            replacement.args(["--set", "VICTORY_GAME_KEYBOARD=0"]);
+        for &switch in switches {
+            replacement.args(["--set", switch]);
         }
         replacement.args(&args[end..]);
         *cmd = replacement;
     }
-    cmd.env("VICTORY_MOUSE_CAPTURE", "0");
-    if palmvi_host {
-        job.lock().unwrap().log.report("Camera test: PalmVI offline input host enabled. PalmVI supplies mouse movement directly to the camera plugin.");
-    } else {
-        cmd.env("VICTORY_OMEGA_TRAINER", "1").env("VICTORY_GAME_KEYBOARD", "0");
-        job.lock().unwrap().log.report("Camera test: enabled Omega's installed plugin host and disabled its mouse capture and keyboard stand-in for this launch.");
+    for (key, value) in switches.iter().filter_map(|switch| switch.split_once('=')) {
+        cmd.env(key, value);
     }
-    Ok(angle_trial)
 }
 
 fn mapping_name(token: &str, pid: u32) -> String {
@@ -248,6 +263,7 @@ impl Drop for Stream {
 }
 
 pub(crate) struct Publisher {
+    pub(super) native: bool,
     pub(super) comparison: Option<LookMethod>,
     pub(super) angle_trial: bool,
     pub(super) hotwire: bool,
@@ -284,6 +300,7 @@ impl LookMethod {
 impl Publisher {
     pub(super) fn new(token: String) -> Self {
         Self {
+            native: false,
             comparison: None,
             angle_trial: false,
             hotwire: false,
@@ -321,7 +338,8 @@ impl Publisher {
             self.release();
             if let std::collections::hash_map::Entry::Vacant(entry) = self.streams.entry(pid) {
                 entry.insert(Stream::create(&name)?);
-                job.lock().unwrap().log.report(format!("Gameplay camera plugin ready in player {pid}. Click inside the game to capture and press Esc to release."));
+                let method = if self.native { "Native camera" } else { "Gameplay camera plugin" };
+                job.lock().unwrap().log.report(format!("{method} ready in player {pid}. Click inside the game to capture and press Esc to release."));
             }
             self.active = Some(pid);
         }
@@ -360,7 +378,7 @@ impl Publisher {
             } else {
                 y
             };
-            let gain = if matches!(self.comparison, Some(LookMethod::Continuous)) {
+            let gain = if self.native || matches!(self.comparison, Some(LookMethod::Continuous)) {
                 layout.direct_mouse_sensitivity()
             } else { layout.sensitivity.clamp(0.1, 5.0) };
             stream.write([x, dy], true, gain);

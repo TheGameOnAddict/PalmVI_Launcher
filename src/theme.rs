@@ -389,6 +389,9 @@ pub fn button_ex(ui: &mut Ui, look: Look, size: Size, icon: Option<char>, label:
     let w = if label_g.is_none() { h } else { (content + pad * 2.0).max(min_w) };
     let live = enabled && !busy;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), if live { Sense::click() } else { Sense::hover() });
+    if !label.is_empty() {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, live, label));
+    }
     if ui.is_rect_visible(rect) {
         let t = hover(ui, resp.id, live && resp.hovered());
         let down = live && resp.is_pointer_button_down_on();
@@ -436,7 +439,9 @@ pub fn small(ui: &mut Ui, look: Look, icon: Option<char>, label: &str, enabled: 
 /// A round button with an icon; the words show instead when no icon font was found.
 pub fn icon_button(ui: &mut Ui, look: Look, size: Size, icon: char, tip: &str) -> Response {
     let r = if has_icons() {
-        button_ex(ui, look, size, Some(icon), "", true, false)
+        let response = button_ex(ui, look, size, Some(icon), "", true, false);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+        response
     } else {
         button_ex(ui, look, size, None, tip, true, false)
     };

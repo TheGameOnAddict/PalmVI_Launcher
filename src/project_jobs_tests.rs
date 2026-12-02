@@ -73,7 +73,7 @@ fn install_and_update_two_local_git_projects() {
     git(&first_source, &["add", "."]);
     git(&first_source, &["commit", "-qm", "Use a file from a submodule"]);
     let mut second = fixture("fixture_b");
-    // PortWatch also lists standalone workspaces without a victory package.
+    // A catalog project can be a standalone workspace without a victory package.
     second.custom = false;
     let mut jobs = ProjectJobs::default();
     let ctx = egui::Context::default();

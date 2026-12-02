@@ -49,21 +49,27 @@ impl App {
             ));
         }
         cards.push(("Next launch", preset, "Open launch settings", 2));
-        ui.columns(cards.len(),|cols|{
-            for (ui,(label,value,hint,tab)) in cols.iter_mut().zip(cards){
+        let mut draw_card = |ui: &mut Ui, (label, value, hint, tab): (&str, String, &str, usize)| {
                 let (r,_)=ui.allocate_exact_size(vec2(ui.available_width(),105.0),Sense::hover());
                 let arrow=Rect::from_min_size(pos2(r.right()-40.0,r.top()+7.0),vec2(32.0,32.0));
                 let body=r;
-                let click=ui.interact(body,ui.make_persistent_id((label,"body")),Sense::click());
+                let click=ui.interact(body,ui.make_persistent_id((label,"body")),Sense::click())
+                    .on_hover_text(&value).on_hover_cursor(egui::CursorIcon::PointingHand);
+                click.widget_info(|| egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button, true, format!("{label}: {value}"),
+                ));
                 ui.painter().add(theme::glass_surface(r,11.0,theme::surface()));
-                ui.painter().rect_stroke(r,11.0,Stroke::new(1.0_f32,if click.hovered(){theme::lilac()}else{theme::line()}));
+                ui.painter().rect_stroke(r,11.0,Stroke::new(1.0_f32,if click.hovered() || click.has_focus(){theme::lilac()}else{theme::line()}));
                 ui.painter().text(r.min+vec2(15.0,16.0),egui::Align2::LEFT_TOP,format!("{label}  ›"),theme::regular(12.0),theme::muted());
                 let text=theme::one_line(ui,&value,theme::strong(17.0),theme::white(),(body.width()-28.0).max(15.0));
                 ui.painter().galley(r.min+vec2(15.0,42.0),text,theme::white());
                 ui.painter().text(r.min+vec2(15.0,75.0),egui::Align2::LEFT_TOP,hint,theme::regular(11.0),theme::muted());
                 if click.clicked(){if tab==0{self.open_save_settings(p.clone());}else{self.switch_tab(ui.ctx(),&p.repo,tab);}}
-                let button=ui.interact(arrow,ui.make_persistent_id(("quick-menu",label)),Sense::click()).on_hover_text(format!("Quick change • {label}"));
-                ui.painter().rect(arrow,6.0,theme::raised(),Stroke::new(1.0_f32,if button.hovered(){theme::lilac()}else{theme::line()}));
+                let quick_label = format!("Quick change • {label}");
+                let button=ui.interact(arrow,ui.make_persistent_id(("quick-menu",label)),Sense::click()).on_hover_text(&quick_label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, quick_label.as_str()));
+                ui.painter().rect(arrow,6.0,theme::raised(),Stroke::new(1.0_f32,if button.hovered() || button.has_focus(){theme::lilac()}else{theme::line()}));
                 let mid=arrow.center();ui.painter().add(egui::Shape::line(vec![mid+vec2(-4.0,-2.0),mid+vec2(0.0,2.0),mid+vec2(4.0,-2.0)],Stroke::new(1.3_f32,theme::lilac())));
                 let id=button.id.with(label);
                 if button.clicked(){ui.memory_mut(|m|m.toggle_popup(id));}
@@ -104,7 +110,13 @@ impl App {
                         }
                     }
                 });
-            }
-        });
+        };
+        if cards.len() > 1 && ui.available_width() < 520.0 {
+            for card in cards { draw_card(ui, card); }
+        } else {
+            ui.columns(cards.len(), |columns| {
+                for (ui, card) in columns.iter_mut().zip(cards) { draw_card(ui, card); }
+            });
+        }
     }
 }

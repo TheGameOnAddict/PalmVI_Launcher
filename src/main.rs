@@ -1,7 +1,7 @@
 //! Mandyhub: a community launcher for VIctory-based projects that run an
 //! Xbox Series game on PC.
 //!
-//! - The list of projects comes from PortWatch (portwatch-vi.xyz), live.
+//! - Discover loads the public project list from BuildWatch.
 //! - Any other GitHub repo can be added by link.
 //! - The game folder is checked for the Xbox files; without them Play stays off.
 //! - Play: the selected repo is downloaded (git), built (cargo) and started.
@@ -23,6 +23,8 @@ mod save_zip;
 mod build_activity;
 mod activity_log;
 #[cfg(windows)]
+mod player_process;
+#[cfg(windows)]
 mod input_tests;
 mod updater;
 mod script_preset;
@@ -36,7 +38,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-const PORTWATCH: &str = "https://portwatch-vi.xyz/data/tracker.json";
+const BUILDWATCH_SITE: &str = "https://buildwatch.online/";
+const BUILDWATCH_FEED: &str = "https://buildwatch.online/builds.js";
 const EXE_NAME: &str = "game_scarlett_master.exe";
 /// What a game folder must hold: the executable, its config and the main archives.
 const REQUIRED: &[&str] = &[
@@ -54,7 +57,7 @@ const REQUIRED: &[&str] = &[
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Project {
     name: String,
-    /// `owner/name` on GitHub.
+    /// `owner/name` on GitHub, or a Git URL for another host.
     repo: String,
     branch: Option<String>,
     gpu: Vec<String>,
@@ -73,7 +76,10 @@ struct Project {
 mod build_zip;
 mod rust_project;
 mod nvidia_rt;
+mod vice_tay;
+mod hotscarlett;
 mod foxhound;
+mod darner;
 #[cfg(windows)]
 mod nvidia_restart;
 mod agility;
@@ -213,13 +219,13 @@ impl LaunchPreset {
 #[derive(Clone, Serialize, Deserialize)]
 struct NvidiaPreset { graphics: GraphicsSettings, baseline: bool }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct ProjectLaunch {
-    foxhound: foxhound::Overrides,
     #[cfg(windows)]
     input_options: input_tests::Options,
     framegen_startup: Option<nvidia_rt::FramegenStartup>,
+    foxhound: foxhound::Overrides,
     controller: Option<controller::Layout>,
     draw_cutoff: Option<u32>,
     args: Option<String>,
@@ -522,14 +528,20 @@ struct Job {
     updated_project: Option<Project>,
     import_error: Option<String>,
     failed: bool,
-    /// The process running now, while the player may stop it (a warm-up).
-    pid: Option<u32>,
-    stoppable: bool,
+    #[cfg(windows)]
+    player_processes: Vec<player_process::PlayerProcess>,
     /// The player pressed Stop.
     stopped: bool,
 }
 
 impl Job {
+    fn can_stop_player(&self) -> bool {
+        #[cfg(windows)]
+        { self.player_processes.iter().any(player_process::PlayerProcess::is_running) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn pending_project_change(&self) -> bool {
         self.imported_project.is_some() || self.updated_project.is_some() || self.removed_archive.is_some()
     }
@@ -555,11 +567,14 @@ impl ProjectJobs {
     }
 
     fn blocker(&self, repo: &str, installing: bool) -> Option<JobHandle> {
-        if let Some(job) = self.get(repo).filter(|j| j.lock().unwrap().running) { return Some(job.clone()); }
+        if let Some(job) = self.get(repo).filter(|j| {
+            let job = j.lock().unwrap();
+            job.running || job.can_stop_player()
+        }) { return Some(job.clone()); }
         if installing { return None; }
         self.0.values().find(|handle| {
             let job = handle.lock().unwrap();
-            job.running && !job.installing
+            !job.installing && (job.running || job.can_stop_player())
         }).cloned()
     }
 
@@ -583,8 +598,8 @@ impl ProjectJobs {
 /// The warm-up and Play share it, so the warm-up fills the cache Play reads.
 #[derive(Clone)]
 struct Launch {
-    foxhound: foxhound::Overrides,
     framegen_startup: nvidia_rt::FramegenStartup,
+    foxhound: foxhound::Overrides,
     original_f1_menu: bool,
     controller: controller::Layout,
     game_dir: PathBuf,
@@ -958,9 +973,13 @@ fn documented_scarlet_script(root: &Path) -> Option<&'static str> {
 
 /// Checks a cloned repo's Cargo.toml for a custom build profile (e.g. `diag`).
 fn detect_build_profile(repo_dir: &Path) -> &'static str {
+    if darner::supported(repo_dir) { return "release"; }
     if nvidia_rt::supported(repo_dir) || nvidia_rt::has_overlay_player(repo_dir) || foxhound::supported(repo_dir) || documented_scarlet_script(repo_dir).is_some() { return "release"; }
     let cargo_toml = repo_dir.join("Cargo.toml");
     if let Ok(text) = std::fs::read_to_string(&cargo_toml) {
+        if hotscarlett::supported(repo_dir) && text.contains("[profile.diagfast]") {
+            return hotscarlett::BUILD_PROFILE;
+        }
         if text.contains("[profile.diag]") {
             return "diag";
         }
@@ -1182,11 +1201,10 @@ fn migrate_old_folders() {
 }
 
 /// Words kept out of the source as text: the game's name in the ways other
-/// sites write it, to replace or skip (`clean_text`, `names_the_game`), and
-/// PortWatch's field name for scores. Each byte is XORed with 0x5A.
+/// sites write it, to replace or skip (`clean_text`, `names_the_game`).
+/// Each byte is XORed with 0x5A.
 const NAMES: &[&[u8]] = &[&[29, 40, 59, 52, 62, 122, 14, 50, 63, 60, 46, 122, 27, 47, 46, 53, 122, 12, 19], &[29, 40, 59, 52, 62, 122, 14, 50, 63, 60, 46, 122, 27, 47, 46, 53, 122, 108], &[29, 14, 27, 122, 12, 19], &[29, 14, 27, 122, 108], &[29, 14, 27, 108], &[29, 14, 27, 12, 19], &[61, 46, 59, 108], &[61, 46, 59, 122, 108]];
 const KEYS: &[&[u8]] = &[&[61, 46, 59, 108], &[61, 46, 59, 44, 51], &[61, 40, 59, 52, 62, 46, 50, 63, 60, 46, 59, 47, 46, 53]];
-const FIELD: &[u8] = &[61, 46, 59];
 
 fn hidden(words: &[&[u8]]) -> Vec<String> {
     words.iter().map(|w| w.iter().map(|b| (b ^ 0x5A) as char).collect()).collect()
@@ -1245,6 +1263,10 @@ fn parse_git_repo(link: &str) -> Option<String> {
 #[cfg(test)]
 #[test]
 fn custom_git_links_preserve_non_github_paths_and_old_github_ids() {
+    assert_eq!(
+        parse_git_repo("https://codeberg.org/TrustNo1-Coder/Darner.git").as_deref(),
+        Some("https://codeberg.org/TrustNo1-Coder/Darner.git")
+    );
     assert_eq!(parse_git_repo("https://github.com/Owner/Project.git").as_deref(), Some("Owner/Project"));
     assert_eq!(parse_git_repo("Owner/Project").as_deref(), Some("Owner/Project"));
     assert_eq!(
@@ -1273,46 +1295,95 @@ fn parse_repo(link: &str) -> Option<String> {
     (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
 }
 
-/// The public projects on PortWatch, best first.
-fn fetch_portwatch() -> Result<Vec<Project>, String> {
-    let body: serde_json::Value = ureq::get(PORTWATCH)
-        .set("User-Agent", "mandyhub")
+fn fetch_buildwatch() -> Result<Vec<Project>, String> {
+    let script = ureq::get(BUILDWATCH_FEED)
+        .set("User-Agent", "PalmVI")
+        .timeout(std::time::Duration::from_secs(15))
         .call()
-        .map_err(|e| format!("PortWatch could not be reached: {e}"))?
-        .into_json()
-        .map_err(|e| format!("PortWatch sent something unreadable: {e}"))?;
-    let efforts = body["efforts"].as_array().ok_or("PortWatch's list has no projects")?;
-    // PortWatch keeps each project's scores under a field named after the game.
-    let field = hidden(&[FIELD]).remove(0);
-    let mut out: Vec<Project> = efforts
+        .map_err(|e| format!("BuildWatch could not be reached: {e}"))?
+        .into_string()
+        .map_err(|e| format!("BuildWatch sent something unreadable: {e}"))?;
+    parse_buildwatch(&script)
+}
+
+fn parse_buildwatch(script: &str) -> Result<Vec<Project>, String> {
+    // The site publishes a JSON object assigned to a JavaScript variable.
+    let (_, json) = script.split_once("window.BUILDWATCH_DATA")
+        .ok_or("BuildWatch's project data is missing")?;
+    let json = json.trim_start().strip_prefix('=')
+        .ok_or("BuildWatch's project data is missing")?;
+    let body: serde_json::Value = serde_json::from_str(json.trim().trim_end_matches(';'))
+        .map_err(|e| format!("BuildWatch sent something unreadable: {e}"))?;
+    let projects = body["projects"].as_array().ok_or("BuildWatch's list has no projects")?;
+    let number = |value: &serde_json::Value| {
+        value.as_f64().or_else(|| value.as_str()?.trim().trim_end_matches('%').trim().parse().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let mut rows: Vec<_> = projects
         .iter()
         .filter_map(|e| {
-            let repo = e["repo"].as_str()?.to_string();
-            parse_repo(&repo)?;
-            if names_the_game(&repo) || names_the_game(e["name"].as_str().unwrap_or("")) {
+            let link = e["url"].as_str()?;
+            let url = url::Url::parse(link).ok()?;
+            // Anonymous review pages provide snapshots and have no Git clone endpoint.
+            if url.scheme() != "https" || url.host_str() == Some("anonymous.4open.science") {
                 return None;
             }
-            if e["stats"]["missing"].as_bool() == Some(true) || e["stats"]["archived"].as_bool() == Some(true) {
+            if url.host_str() == Some("github.com") && url.path().trim_matches('/').split('/').count() != 2 {
                 return None;
             }
-            Some(Project {
-                name: clean_text(e["name"].as_str().unwrap_or(&repo)),
-                branch: e["branch"].as_str().map(str::to_string),
-                gpu: e["gpu"].as_array().map(|g| g.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-                fps: e[field.as_str()]["fps"].as_f64(),
-                render: e[field.as_str()]["render"].as_f64(),
-                verified: e["verification"].as_str() == Some("portwatch"),
-                summary: clean_text(e["summary"].as_str().unwrap_or("")),
+            let repo = parse_git_repo(link)?;
+            let name = e["name"].as_str().unwrap_or(&repo);
+            if names_the_game(&repo) || names_the_game(name) {
+                return None;
+            }
+            let gpu = e["vendor"].as_str().into_iter().filter(|vendor| !vendor.is_empty())
+                .map(str::to_ascii_uppercase).collect();
+            Some((number(&e["score"]).unwrap_or(0.0), Project {
+                name: clean_text(name),
+                branch: None,
+                gpu,
+                fps: number(&e["metrics"]["fps"]),
+                render: number(&e["metrics"]["graphics"]).filter(|n| *n <= 100.0).map(|n| n / 100.0),
+                verified: e["verified"].as_bool().unwrap_or(false),
+                summary: clean_text(e["desc"].as_str().unwrap_or("")),
                 custom: false,
                 local_exe: None,
                 archive_exe: None,
                 repo,
-            })
+            }))
         })
         .collect();
-    let score = |p: &Project| p.render.unwrap_or(0.0) * 10.0 + p.fps.unwrap_or(0.0) + if p.verified { 5.0 } else { 0.0 };
-    out.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    Ok(out)
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows.into_iter().map(|(_, project)| project)
+        .filter(|project| seen.insert(project_key(&project.repo))).collect())
+}
+
+#[test]
+fn buildwatch_catalog_ranks_and_normalizes_importable_projects() {
+    let script = r##"
+// Public feed
+window.BUILDWATCH_DATA = {"projects":[
+  {"name":"Preview","url":"#","score":100},
+  {"name":"Snapshot","url":"https://anonymous.4open.science/r/sample/","score":99},
+  {"name":"Repository tab","url":"https://github.com/Owner/Example/releases","score":98},
+  {"name":"Darner","url":"https://codeberg.org/Owner/Darner.git","score":70,"vendor":"nvidia","verified":false,"metrics":{"fps":"N/A"}},
+  {"name":"Example","url":"https://github.com/Owner/Example","score":80,"vendor":"amd","verified":true,"metrics":{"fps":"25","graphics":"86%"},"desc":"A community project"},
+  {"name":"Duplicate","url":"https://github.com/owner/example.git","score":60}
+]};
+"##;
+    let projects = parse_buildwatch(script).unwrap();
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0].repo, "Owner/Example");
+    assert_eq!(projects[0].gpu, ["AMD"]);
+    assert_eq!(projects[0].fps, Some(25.0));
+    assert_eq!(projects[0].render, Some(0.86));
+    assert_eq!(projects[0].summary, "A community project");
+    assert!(projects[0].verified);
+    assert_eq!(projects[1].repo, "https://codeberg.org/Owner/Darner.git");
+    assert_eq!(projects[1].fps, None);
+    assert!(!projects[1].verified);
+    assert!(parse_buildwatch("window.BUILDWATCH_DATA = fetch('/');").is_err());
 }
 
 #[cfg(windows)]
@@ -1460,9 +1531,20 @@ impl App {
 
     fn refresh_projects(&mut self, ctx: &egui::Context) {
         *self.projects.lock().unwrap() = None;
+        let saved_ids: std::collections::HashMap<_, _> = self.saved.known_projects.iter()
+            .chain(&self.saved.custom)
+            .map(|p| (project_key(&p.repo), p.repo.clone()))
+            .collect();
         let (slot, ctx) = (self.projects.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let r = fetch_portwatch();
+            let r = fetch_buildwatch().map(|mut projects| {
+                for project in &mut projects {
+                    if let Some(saved_id) = saved_ids.get(&project_key(&project.repo)) {
+                        project.repo.clone_from(saved_id);
+                    }
+                }
+                projects
+            });
             *slot.lock().unwrap() = Some(r);
             ctx.request_repaint();
         });
@@ -1496,7 +1578,12 @@ impl App {
     fn all_projects(&self) -> Vec<Project> {
         let mut v: Vec<Project> = self.saved.custom.clone();
         if let Some(Ok(list)) = &*self.projects.lock().unwrap() {
-            v.extend(list.iter().cloned());
+            v.extend(list.iter().cloned().map(|mut project| {
+                if let Some(saved) = self.saved.known_projects.iter().find(|p| p.repo == project.repo) {
+                    project.branch.clone_from(&saved.branch);
+                }
+                project
+            }));
         }
         for p in &self.saved.known_projects{if !v.iter().any(|q|q.repo==p.repo){v.push(p.clone());}}
         v
@@ -1599,7 +1686,8 @@ impl App {
             self.saved.refresh_repo_preset(&p)
         } else { Ok(None) };
         let settings = self.saved.project_launch.get(&project_key(&p.repo));
-        let mut launch = self.saved.launch(&p.repo, matches!(&script, Ok(Some((_, true)))));
+        let launch = self.saved.launch(&p.repo, matches!(&script, Ok(Some((_, true)))));
+        let mut launch = launch;
         let launch_root = project_script_root(&p);
         if foxhound::supported(&launch_root) {
             launch.warm_first = !launch.foxhound.skip_shaders || !launch.foxhound.skip_pipelines;
@@ -1649,11 +1737,11 @@ impl App {
                 }
                 Kind::InstallFsr => project_exe(&p).and_then(|exe| {
                     stage(&job, &ctx, "Installing AMD FSR files");
-                    run(&job, &ctx, Command::new(exe).arg("get-fsr").current_dir(project_script_root(&p)).stdin(Stdio::null()))
+                    run(&job, &ctx, darner::tool(&exe, &project_script_root(&p), &p.repo).arg("get-fsr"))
                 }),
                 Kind::InstallDlss => project_exe(&p).and_then(|exe| {
                     stage(&job, &ctx, "Downloading NVIDIA Streamline for DLSS and frame generation");
-                    run(&job, &ctx, Command::new(exe).arg("get-dlss").current_dir(project_script_root(&p)).stdin(Stdio::null()))
+                    run(&job, &ctx, darner::tool(&exe, &project_script_root(&p), &p.repo).arg("get-dlss"))
                 }),
                 Kind::Play(choice) => play(&job, &ctx, &p, &launch, choice),
                 Kind::Uninstall => uninstall(&job, &ctx, &p),
@@ -1677,8 +1765,6 @@ impl App {
             {
                 let mut j = job.lock().unwrap();
                 j.running = false;
-                j.pid = None;
-                j.stoppable = false;
                 if matches!(kind, Kind::Play(_) | Kind::Warm) {
                     let result = match &r {
                         _ if j.stopped => "Stopped by user".to_owned(),
@@ -1792,7 +1878,7 @@ fn cargo_artifacts(job: &Arc<Mutex<Job>>, ctx: &egui::Context, cargo: &mut Comma
     }
     let artifacts = Arc::new(Mutex::new(Vec::new()));
     let captured = artifacts.clone();
-    run_with_output(job, ctx, cargo, None, |_| {}, move |line| {
+    run_with_output(job, ctx, cargo, None, false, |_| {}, move |line| {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else { return Some(line) };
         if message["reason"] == "compiler-artifact" && message["executable"].is_string() {
             captured.lock().unwrap().push(message);
@@ -1819,7 +1905,9 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
     }
     cargo.current_dir(&workspace);
     if let Some(bin) = player_binary {
-        cargo.args(["-p", "victory"]);
+        let is_darner = darner::supported(&workspace);
+        cargo.args(["-p", if is_darner { "darner" } else { "victory" }]);
+        let _darner_menu = if is_darner { f1_menu::prepare_darner_autosave(&workspace)? } else { None };
         if foxhound_diag { cargo.args(["--features", "diagnostics"]); }
         let configure_agility = agility::compatible(&metadata) && agility::windows_10()?;
         let native_agility = configure_agility && agility::native_feature(&metadata);
@@ -1828,6 +1916,10 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
         }
         if native_agility {
             cargo.args(["--features", "agility"]);
+        }
+        if profile == hotscarlett::BUILD_PROFILE && hotscarlett::supported(&workspace) {
+            cargo.args(["--features", hotscarlett::BUILD_FEATURES]);
+            job.lock().unwrap().log.push("Building with HotScarlett’s diagfast profile and diagnostics,mimalloc features.".into());
         }
         // Scarlett's diag profile and Cargo's diagnostics feature are separate switches.
         if profile == "diag"
@@ -1863,7 +1955,7 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
             }
         };
         if input_host.is_some() {
-            job.lock().unwrap().log.push("Building offline camera and seat plugin support.".into());
+            job.lock().unwrap().log.push("Building camera and vehicle detection support.".into());
         }
         let mut result = cargo_artifacts(job, ctx, &mut cargo);
         if result.is_err() && !job.lock().unwrap().stopped {
@@ -1902,12 +1994,20 @@ fn build_project(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, dir: &
         let executable = Path::new(player);
         let relative = executable.strip_prefix(target).map_err(|_| "Cargo reported a player outside the install folder")?;
         if !executable.is_file() { return Err(format!("the build made no {}", executable.display())); }
+        if is_darner && agility::windows_10()? && !executable.parent().is_some_and(|parent| parent.join("D3D12/D3D12Core.dll").is_file()) {
+            stage(job, ctx, "Installing Microsoft's Direct3D runtime for Darner");
+            run(job, ctx, darner::tool(executable, &workspace, &p.repo).arg("get-d3d12"))?;
+        }
         if configure_agility {
             agility::configure(job, ctx, &cargo, executable, target, dir)?;
         }
         #[cfg(windows)]
         if controller::runtime_input::supports_offline_host(executable) {
             job.lock().unwrap().log.push("Verified camera and seat host in the built player.".into());
+        }
+        #[cfg(windows)]
+        if controller::runtime_input::supports_native_look(executable) {
+            job.lock().unwrap().log.push("Verified native camera and vehicle reader in the built player.".into());
         }
         if let Some(mut input) = input { input.restore()?; }
         if let Some(mut menu) = menu { menu.restore()?; }
@@ -1961,8 +2061,9 @@ fn project_exe(p: &Project) -> Result<PathBuf, String> {
 /// The environment victory.exe runs with, the same for the warm-up and for
 /// Play: the project's own env vars (from its scripts/play.ps1) first, then
 /// the mode, its data and cache folders, and the player's switches.
-fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
+fn victory_env(c: &mut Command, p: &Project, l: &Launch, hot: Option<&hotscarlett::LaunchDefaults>) {
     let root = project_script_root(p);
+    let vice_tay = vice_tay::supported(&root);
     let foxhound = foxhound::supported(&root);
     if let Some(program) = p.archive_program() {
         if let Some(directory) = program.parent() {
@@ -1978,10 +2079,12 @@ fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
     } else if let Some(parent) = p.local_exe.as_deref().and_then(|exe| Path::new(exe).parent()).filter(|p| p.is_dir()) {
         c.current_dir(parent);
     }
-    if l.scarlett_shader_pass || l.scarlet_fps {
+    if l.scarlett_shader_pass || l.scarlet_fps || vice_tay || hot.is_some() {
         for (key, _) in std::env::vars_os() {
             let upper = key.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("VICTORY_") && !(l.scarlet_fps && upper == "VICTORY_CONFIG") {
+            if upper.starts_with("VICTORY_")
+                && !(l.scarlet_fps && upper == "VICTORY_CONFIG")
+                && !(vice_tay && vice_tay::PRESERVED_ENV.contains(&upper.as_str())) {
                 c.env_remove(key);
             }
         }
@@ -1992,7 +2095,19 @@ fn victory_env(c: &mut Command, p: &Project, l: &Launch) {
             c.env(&k, &v);
         }
     }
-    if !foxhound && l.series_s && (!l.scarlet_fps || l.graphics_override) {
+    if vice_tay {
+        let adapter_override = l.extra.lines().any(|line| line.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "VICTORY_D3D12_ADAPTER"));
+        let mut settings = vice_tay::defaults(hardware::vice_tay(), adapter_override);
+        if l.graphics_override {
+            settings.insert("VICTORY_FULLSCREEN", if l.fullscreen { "1" } else { "0" }.into());
+        }
+        c.envs(settings);
+    }
+    if let Some(defaults) = hot {
+        c.envs(&defaults.env);
+    }
+    if !foxhound && l.series_s && ((!l.scarlet_fps && hot.is_none()) || l.graphics_override) {
         c.env("VICTORY_OWN_UPSCALER", "1");
         c.env("VICTORY_RENDER_SCALE", format!("{:.2}", l.scale));
     }
@@ -2136,19 +2251,32 @@ fn warm(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) 
 fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: &Launch) -> Result<(String, bool), String> {
     stage(job, ctx, "Warming up shaders (checking build support)");
     prepare_launch_folders(base)?;
+    if base.get_current_dir().is_some_and(darner::supported) {
+        stage(job, ctx, "Preloading with Darner");
+        let mut command = darner::warm_command(base, &l.game_dir);
+        job.lock().unwrap().log.command("Darner preload", &command, false);
+        run_with_output(job, ctx, &mut command, None, true, |_| {}, Some)?;
+        return Ok(("Darner preload completed".into(), true));
+    }
     let files: Vec<PathBuf> = WARM_FILES.iter().map(|f| l.game_dir.join(f)).filter(|f| f.is_file()).collect();
     if files.is_empty() && !l.scarlet_fps {
         return Err("the game files were not found: choose their folder in Settings".into());
     }
+    let vice_tay = base.get_current_dir().is_some_and(vice_tay::supported);
     let foxhound = base.get_current_dir().is_some_and(foxhound::supported);
-    let translate = if l.scarlett_shader_pass || l.scarlet_fps || foxhound { None } else { victory_help(base, "translate") };
+    let hot = base.get_current_dir().filter(|root| hotscarlett::supported(root))
+        .and_then(|root| hotscarlett::launch_defaults(root, None, None, false).ok());
+    let translate = if l.scarlett_shader_pass || l.scarlet_fps || vice_tay || foxhound || hot.is_some() { None } else { victory_help(base, "translate") };
     let translate_cache = translate.as_deref().filter(|help| supports_flag(help, "--cache"));
     let mut commands = Vec::new();
     let mut shaders = child_command(base);
     let mut stamp = None;
     let foxhound_wave32 = foxhound && !base.get_envs().any(|(key, _)| key == "VICTORY_HOST_WAVE")
         && hardware::foxhound_wave32();
-    if foxhound {
+    if vice_tay {
+        let source = launch_folder(base, "VICTORY_GAME_DIR").unwrap_or_else(|| l.game_dir.clone());
+        shaders.args(["shaders", "--if-needed"]).arg(source);
+    } else if foxhound {
         if foxhound_wave32 {
             shaders.env("VICTORY_HOST_WAVE", "32");
         }
@@ -2157,7 +2285,7 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
         shaders.arg("shaders").arg(&l.game_dir);
     } else if l.scarlet_fps {
         shaders.arg("shaders").arg(&l.game_dir);
-    } else if l.scarlett_shader_pass {
+    } else if l.scarlett_shader_pass || hot.is_some() {
         let rpf = l.game_dir.join("shaders.rpf");
         if !rpf.is_file() { return Err(format!("Shader archive missing: {}", rpf.display())); }
         stamp = shader_stamp(base, &rpf);
@@ -2198,7 +2326,9 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
         } else if let Some(help) = victory_help(base, "warm") {
             let mut pipelines = child_command(base);
             pipelines.arg("warm");
-            if supports_flag(&help, "--used") { pipelines.arg("--used"); }
+            if supports_flag(&help, "--used") && !hot.as_ref().is_some_and(|settings| settings.prepare == Some(true)) {
+                pipelines.arg("--used");
+            }
             commands.push(pipelines);
         } else {
             status.push_str(" · pipeline warm-up unavailable");
@@ -2230,11 +2360,7 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
         let captured = shader_totals.clone();
         let pipeline_summary = Arc::new(Mutex::new(None));
         let pipeline_output = pipeline_summary.clone();
-        let result = run_with_output(job, ctx, &mut command, None, |pid| {
-            let mut j = job.lock().unwrap();
-            j.pid = Some(pid);
-            j.stoppable = true;
-        }, move |line| {
+        let result = run_with_output(job, ctx, &mut command, None, true, |_| {}, move |line| {
             if separate_pipelines && line.contains(" pipelines known, ") && line.contains(" to make, ") {
                 *pipeline_output.lock().unwrap() = Some(line.clone());
             }
@@ -2247,12 +2373,7 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
             }
             Some(line)
         });
-        let stopped = {
-            let mut j = job.lock().unwrap();
-            j.stoppable = false;
-            j.pid = None;
-            j.stopped
-        };
+        let stopped = job.lock().unwrap().stopped;
         if stopped {
             job.lock().unwrap().log.report(format!("{label} result: stopped by user."));
             return Err("stopped".into());
@@ -2293,7 +2414,8 @@ fn run_warm_pass(job: &Arc<Mutex<Job>>, ctx: &egui::Context, base: &Command, l: 
 /// Starts the installed build of `p`, warming its shaders first when the player asked for that.
 fn game_command(exe: &Path, p: &Project, l: &Launch, job: Option<&JobHandle>) -> Result<Command, String> {
     let root = project_script_root(p);
-    let packaged_overlay = (p.archive_exe.is_some() || (p.local_exe.is_some() && p.name.to_ascii_lowercase().contains("nvidia"))) && victory_help(&Command::new(exe), "play")
+    if darner::supported(&root) { return darner::command(exe, &root, &p.repo, l); }
+    let packaged_overlay = (p.archive_exe.is_some() || p.local_exe.is_some()) && victory_help(&Command::new(exe), "play")
         .is_some_and(|help| ["--series-s", "--dlss", "--set", "--no-framegen-ready", "--res"].iter().all(|flag| supports_flag(&help, flag)));
     if nvidia_rt::supported(&root) || nvidia_rt::has_overlay_player(&root) || packaged_overlay {
         let mut command = nvidia_rt::command(exe, &root, &p.repo, l)?;
@@ -2335,12 +2457,31 @@ fn game_command(exe: &Path, p: &Project, l: &Launch, job: Option<&JobHandle>) ->
             job.foxhound_priority = Some(l.foxhound.priority.clone());
         }
     }
-    if explicit_console.is_none() && (foxhound || l.scarlet_fps || l.series_s || l.output != OutputResolution::Default) {
-        let series_s = if foxhound { l.foxhound.series_s(l.series_s) } else { l.series_s };
+    let hot = if hotscarlett::supported(&root) {
+        let series_s = explicit_console.and_then(|arg| match arg {
+            "series-s" => Some(true), "series-x" => Some(false), _ => None,
+        }).or_else(|| l.graphics_override.then_some(l.series_s));
+        let revision = installed_revision(&p.repo);
+        let defaults = hotscarlett::launch_defaults(&root, revision.as_deref(), series_s, l.controller.mode == controller::Mode::Native)?;
+        if let Some(job) = job {
+            let mut job = job.lock().unwrap();
+            job.log.report("Author defaults: HotScarlett launch settings applied.");
+            if exe.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(hotscarlett::BUILD_PROFILE)) && p.is_git() {
+                job.log.report("Reinstall to build HotScarlett with the author’s diagfast and mimalloc options.");
+            }
+            if defaults.prepare == Some(true) {
+                job.log.report("HotScarlett requested graphics preparation. PalmVI uses its configured warm-up without a separate game boot.");
+            }
+            for warning in &defaults.warnings { job.log.report(warning.clone()); }
+        }
+        Some(defaults)
+    } else { None };
+    if explicit_console.is_none() && (foxhound || l.scarlet_fps || l.series_s || l.output != OutputResolution::Default || vice_tay::supported(&root) || hot.is_some()) {
+        let series_s = if foxhound { l.foxhound.series_s(l.series_s) } else { hot.as_ref().map_or(l.series_s, |defaults| defaults.series_s) };
         c.args(["--console", if series_s { "series-s" } else { "series-x" }]);
     }
     c.args(&l.args);
-    victory_env(&mut c, p, l);
+    victory_env(&mut c, p, l, hot.as_ref());
     if let Some(cache) = &l.shader_cache { c.env("VICTORY_CACHE_DIR", cache); }
     Ok(c)
 }
@@ -2402,10 +2543,19 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
         if l.warm_first && l.pipelines { "yes" } else { "no" },
     ));
     let mut c = game_command(&exe, p, l, Some(job))?;
+    let is_darner = c.get_current_dir().is_some_and(darner::supported);
+    if is_darner {
+        c = darner::input(c, &l.controller, &darner::home(&p.repo))?;
+        job.lock().unwrap().log.report(if l.controller.uses_mapper() {
+            "Input: PalmVI on-foot bindings supplied to Darner. Darner handles native mouse and vehicle detection."
+        } else {
+            "Input: managed by Darner. Configure input in the game's F1 menu."
+        });
+    }
     c.env("PALMVI_F1_STYLE", if l.original_f1_menu { "original" } else { "palmvi" });
-    let mut warm_base = l.warm_first.then(|| child_command(&c));
+    let mut warm_base = (l.warm_first && !is_darner).then(|| child_command(&c));
     #[cfg(windows)]
-    let pad = controller::virtual_pad::connect(&l.controller, &mut c, job)?;
+    let pad = if is_darner { None } else { controller::virtual_pad::connect(&l.controller, &mut c, job)? };
     let root = workspace();
     let data_root = root.join("data");
     let project_data = data_root.join(slug(&p.repo));
@@ -2440,6 +2590,7 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
     }).map_err(|error| format!("Could not prepare saves: {error}"))?;
     if data != project_data {
         c.env("VICTORY_DATA_DIR", &data);
+        if is_darner { darner::data(&mut c, &data); }
         if let Some(base) = &mut warm_base { base.env("VICTORY_DATA_DIR", &data); }
     }
     prepare_launch_folders(&c)?;
@@ -2457,17 +2608,25 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
             job.log.report(format!("Warm-up failed: {e}. Continued to game launch."));
             job.log.push(format!("Warm-up failed: {e}. Starting the game anyway."));
         }
+    } else if is_darner {
+        job.lock().unwrap().log.report("Shader preparation: managed by Darner's native Play command.");
     } else {
         job.lock().unwrap().warm_status = Some("Warm-up off in Settings".into());
     }
     stage(job, ctx, "Playing");
     #[cfg(windows)]
-    let _prompt_folder = controller::prompts::for_session(&mut c, &l.game_dir, &l.controller, pad.as_ref(), job);
+    let _prompt_folder = if is_darner { None } else {
+        controller::prompts::for_session(&mut c, &l.game_dir, &l.controller, pad.as_ref(), job)
+    };
     let foxhound_display = foxhound::native_display(&c);
-    let fullscreen = l.fullscreen && foxhound_display.is_none();
+    let native_play = c.get_args().next().is_some_and(|arg| arg == "play");
+    let fullscreen = !native_play && l.fullscreen && foxhound_display.is_none();
     {
         let mut job = job.lock().unwrap();
         job.log.command("Game launch", &c, true);
+        if c.get_current_dir().is_some_and(vice_tay::supported) {
+            job.log.report("Author defaults: Vice-Tay automatic hardware tuning applied.");
+        }
         let args: Vec<_> = c.get_args().take_while(|arg| *arg != "--").collect();
         let console = args.iter().enumerate().find_map(|(index, arg)| {
             let arg = arg.to_str()?;
@@ -2476,9 +2635,14 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
             })
         });
         job.log.report(format!("Configured graphics profile: {}", if l.series_s { "Series S" } else { "Series X" }));
-        if args.first().is_some_and(|arg| *arg == "play") {
+        if is_darner {
+            job.log.report("Native Darner play mode. Saved F1 settings apply at startup.");
+        } else if args.first().is_some_and(|arg| *arg == "play") {
             job.log.report(format!("Native NVIDIA play mode ({}). Saved F1 choices can override console, resolution, DLSS and frame cap.",
                 if !nvidia_rt::supported(&project_script_root(p)) { "upstream defaults" } else if l.nvidia_plain { "Plain" } else { "installed PLAY.cmd Fast settings" }));
+            if let Some(path) = launch_folder(&c, f1_menu::settings::PROFILE_ENV) {
+                job.log.report(format!("F1 settings file: {}", path.display()));
+            }
         } else {
             job.log.report(format!("Console passed to VIctory: {}", console.unwrap_or("build default (no --console argument)")));
             job.log.report(format!("Configured render scale: {:.0}%", l.scale * 100.0));
@@ -2486,6 +2650,8 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
         job.log.report(format!("Configured output resolution: {}", l.output.label()));
         if let Some(display) = foxhound_display {
             job.log.report(format!("Foxhound display mode: {display}. Window mode is managed by Foxhound."));
+        } else if native_play {
+            job.log.report("Window mode is managed by the player's native Play command and saved F1 settings.");
         } else {
             job.log.report(format!("Borderless fullscreen: {}", if fullscreen { "on" } else { "off" }));
         }
@@ -2530,11 +2696,11 @@ fn play(job: &Arc<Mutex<Job>>, ctx: &egui::Context, p: &Project, l: &Launch, cho
 
 /// Runs `c`, its output lines into the job's log.
 fn run(job: &Arc<Mutex<Job>>, ctx: &egui::Context, c: &mut Command) -> Result<(), String> {
-    run_with_output(job, ctx, c, None, |_| {}, Some)
+    run_with_output(job, ctx, c, None, false, |_| {}, Some)
 }
 
 fn run_game<T>(job: &JobHandle, ctx: &egui::Context, c: &mut Command, p: &Project, spawned: impl FnOnce(u32) -> T) -> Result<(), String> {
-    run_with_output(job, ctx, c, Some(&p.repo), spawned, Some)
+    run_with_output(job, ctx, c, Some(&p.repo), true, spawned, Some)
 }
 
 fn run_with_output<T>(
@@ -2542,10 +2708,11 @@ fn run_with_output<T>(
     ctx: &egui::Context,
     c: &mut Command,
     playing_repo: Option<&str>,
+    track_player: bool,
     spawned: impl FnOnce(u32) -> T,
     filter: impl Fn(String) -> Option<String> + Send + Sync + 'static,
 ) -> Result<(), String> {
-    let status = run_process(job, ctx, c, playing_repo, spawned, filter)?;
+    let status = run_process(job, ctx, c, playing_repo, track_player, spawned, filter)?;
     status.success().then_some(()).ok_or_else(|| format!("{:?} ended with {status}", c.get_program()))
 }
 
@@ -2554,6 +2721,7 @@ fn run_process<T>(
     ctx: &egui::Context,
     c: &mut Command,
     playing_repo: Option<&str>,
+    _track_player: bool,
     spawned: impl FnOnce(u32) -> T,
     filter: impl Fn(String) -> Option<String> + Send + Sync + 'static,
 ) -> Result<std::process::ExitStatus, String> {
@@ -2562,6 +2730,18 @@ fn run_process<T>(
     #[cfg(windows)]
     let vehicle_trial = playing_repo.and_then(|_| input_tests::prepare_vehicle(job, c));
     let mut child = c.spawn().map_err(|e| format!("could not start {:?}: {e}", c.get_program()))?;
+    #[cfg(windows)]
+    if _track_player {
+        let mut state = job.lock().unwrap();
+        match player_process::PlayerProcess::track(&child) {
+            Ok(process) => {
+                state.player_processes.retain(player_process::PlayerProcess::is_running);
+                state.player_processes.push(process);
+            }
+            Err(error) => state.log.report(format!("Could not track the player process for Stop: {error}")),
+        }
+        ctx.request_repaint();
+    }
     #[cfg(windows)]
     if playing_repo.is_some() {
         use std::os::windows::io::AsRawHandle;
@@ -2588,13 +2768,25 @@ fn run_process<T>(
     let caption = session.as_ref().map(|s| window_metrics::watch(child.id(), s.clone()));
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let filter = Arc::new(filter);
+    let repaint = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let started = std::time::Instant::now();
+    let repaint_for_output = move |ctx: &egui::Context| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let interval = started.elapsed().as_millis() as u64 / 100 + 1;
+        if repaint.fetch_max(interval, Relaxed) < interval {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    };
     let pipe = |r: Box<dyn std::io::Read + Send>, filter_stdout: bool| {
         let (job, ctx) = (job.clone(), ctx.clone());
         let filter = filter.clone();
         let session = session.clone();
+        let repaint_for_output = repaint_for_output.clone();
         std::thread::spawn(move || {
-            for bytes in BufReader::new(r).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes)).into_owned();
+            for mut bytes in BufReader::new(r).split(b'\n').map_while(Result::ok) {
+                if bytes.last() == Some(&b'\r') { bytes.pop(); }
+                let line = String::from_utf8(bytes)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
                 let Some(line) = (if filter_stdout { filter(line) } else { Some(line) }) else { continue };
                 if let Some(session) = &session {
                     session.observe(&line);
@@ -2604,7 +2796,7 @@ fn run_process<T>(
                 let line = input_tests::timestamp_vehicle_event(&mut j.input_trial, &line).unwrap_or(line);
                 j.log.push(line);
                 drop(j);
-                ctx.request_repaint();
+                repaint_for_output(&ctx);
             }
         })
     };
@@ -2617,19 +2809,23 @@ fn run_process<T>(
     {
         nvidia_restart::follow(&child, c, status, |event| {
             match event {
-                nvidia_restart::Event::Waiting => job.lock().unwrap().log.report("Waiting for the NVIDIA player's restart."),
+                nvidia_restart::Event::Waiting => {
+                    job.lock().unwrap().log.report("Waiting for the NVIDIA player's restart.");
+                    ctx.request_repaint();
+                }
                 nvidia_restart::Event::Started(pid) => {
                     job.lock().unwrap().log.report(format!("NVIDIA player restarted (PID {pid}). Continuing the same play session."));
-                    if c.get_envs().any(|(k,v)| k == "VICTORY_FULLSCREEN" && v == Some("1".as_ref())) { fullscreen::keep_borderless(pid); }
+                    ctx.request_repaint();
                 }
                 nvidia_restart::Event::Line(line) => {
                     if let Some(session) = &session { session.observe(&line); }
                     let mut state = job.lock().unwrap();
                     let line = input_tests::timestamp_vehicle_event(&mut state.input_trial, &line).unwrap_or(line);
                     state.log.push(line);
+                    drop(state);
+                    repaint_for_output(ctx);
                 }
             }
-            ctx.request_repaint();
         }).map_err(|error| format!("Following the NVIDIA player restart: {error}"))
     } else { Ok(status) };
     #[cfg(not(windows))]
@@ -2750,7 +2946,7 @@ impl App {
                     stage(&job, &ctx, &format!("Installing {what} (this can take a while)"));
                     let mut c = Command::new("winget");
                     c.args(&args);
-                    let status = run_process(&job, &ctx, &mut c, None, |_| {}, Some)
+                    let status = run_process(&job, &ctx, &mut c, None, false, |_| {}, Some)
                         .map_err(|error| format!("{what}: {error}"))?;
                     if tools::winget_already_installed(status.code()) {
                         job.lock().unwrap().log.push(format!("{what} is already installed according to winget. Checking whether it is usable."));
@@ -2859,6 +3055,13 @@ impl App {
         let listed = self.projects.lock().unwrap().is_some();
         let due = if self.last_auto_check < 0.0 { listed || now > 10.0 } else { now - self.last_auto_check > AUTO_CHECK_SECS };
         if !due {
+            ctx.request_repaint_after(std::time::Duration::from_secs(30));
+            return;
+        }
+        if self.project_jobs.0.values().any(|job| {
+            let job = job.lock().unwrap();
+            job.running && job.play_stats.is_some()
+        }) {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
             return;
         }

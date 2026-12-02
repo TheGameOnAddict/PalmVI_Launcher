@@ -9,9 +9,11 @@ pub(crate) use appearance::{Appearance, MIDNIGHT};
 
 #[derive(Default)]
 pub(crate) struct Studio {
-    pub(super) settings_tab: usize,
+    pub(super) settings_tab: SettingsPage,
+    pub(super) settings_query: String,
     library_filter: usize,
     discover_az: bool,
+    discover_search: String,
     library_sort: LibrarySort,
     artwork: Artwork,
     specs_open: bool,
@@ -29,6 +31,8 @@ pub(super) struct RemoveRepo {
 }
 
 mod quick;
+mod settings;
+pub(super) use settings::SettingsPage;
 #[cfg(test)]
 pub(super) mod tests;
 pub(super) mod widgets;
@@ -54,8 +58,7 @@ impl LibrarySort {
 }
 
 struct LibraryColumns {
-    status: f32,
-    last_played: f32,
+    status: Option<(f32, f32)>,
     fps: f32,
 }
 
@@ -64,7 +67,10 @@ impl LibraryColumns {
         let fps = width - 232.0;
         let last_played = fps - 125.0;
         let status = (last_played * 0.71).min(last_played - 96.0);
-        Self { status, last_played, fps }
+        Self {
+            status: (width >= 800.0).then_some((status, last_played)),
+            fps,
+        }
     }
 }
 
@@ -231,29 +237,76 @@ impl App {
 
     fn save_manager_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         theme::title(ui, "Save manager", 34.0, ui.available_width());
-        let projects = self.library_projects();
-        let projects = if projects.is_empty() { self.all_projects() } else { projects };
-        let mut current = self.save_manager.as_ref().and_then(|picker| projects.iter().find(|p| p.repo == picker.project.repo)).cloned()
-            .or_else(|| self.selected_project()).or_else(|| projects.first().cloned());
-        let Some(_) = current else { note(ui, "Import a project to manage its saves."); return; };
+        let mut projects = self.library_projects();
+        if projects.is_empty() {
+            projects = self.all_projects();
+        }
+        projects.sort_by_cached_key(|project| self.display_name(project).to_lowercase());
+        let find_project = |repo: &str| projects.iter().find(|project| project.repo == repo);
+        let current = self.save_manager.as_ref()
+            .and_then(|picker| find_project(&picker.project.repo))
+            .or_else(|| self.saved.selected.as_deref().and_then(find_project))
+            .or_else(|| projects.first());
+        let Some(mut project) = current.cloned() else {
+            note(ui, "Import a project to manage its saves.");
+            return;
+        };
         let private = self.screenshot_projects.is_some();
-        let mut rescan = false;
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("save-manager-build").width(220.0)
-                .selected_text(current.as_ref().map(|p| self.display_name(p)).unwrap_or_default()).show_ui(ui, |ui| {
-                    for project in &projects {
-                        if ui.selectable_label(current.as_ref().is_some_and(|p| p.repo == project.repo), self.display_name(project)).clicked() {
-                            current = Some(project.clone());
+        let rescan = ui.horizontal_wrapped(|ui| {
+            ui.label("Project");
+            let name = self.display_name(&project);
+            let picker = ui.add_sized(
+                [ui.available_width().clamp(128.0, 280.0), theme::CONTROL_H],
+                egui::Button::new(format!("{name}  ▾")).truncate(),
+            ).on_hover_text("Choose another project");
+            let popup = ui.make_persistent_id("save-manager-build");
+            let query_id = popup.with("search");
+            if picker.clicked() {
+                ui.memory_mut(|memory| memory.toggle_popup(popup));
+                ui.data_mut(|data| data.remove::<String>(query_id));
+            }
+            egui::popup_below_widget(ui, popup, &picker, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_width(picker.rect.width());
+                let mut query = ui.data(|data| data.get_temp::<String>(query_id)).unwrap_or_default();
+                if projects.len() > 5 && !private {
+                    let field = theme::field(ui, &mut query, "Find a project…", ui.available_width(), Some(glyph::SEARCH));
+                    if picker.clicked() {
+                        field.request_focus();
+                    }
+                    ui.data_mut(|data| data.insert_temp(query_id, query.clone()));
+                }
+                let query = if private { "" } else { query.trim() }.to_lowercase();
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    let mut matches = false;
+                    for candidate in &projects {
+                        let name = self.display_name(candidate);
+                        if !name.to_lowercase().contains(&query) && !candidate.repo.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        matches = true;
+                        if ui.selectable_label(candidate.repo == project.repo, name).clicked() {
+                            project = candidate.clone();
+                            ui.memory_mut(|memory| memory.close_popup());
                         }
                     }
+                    if !matches {
+                        note(ui, "No projects match your search.");
+                    }
                 });
-            rescan = ui.button("Scan for saves").clicked();
-        });
-        let Some(project) = current else { return; };
-        if rescan || self.save_manager.as_ref().is_none_or(|picker| picker.project.repo != project.repo) {
+            });
+            theme::button(ui, Look::Secondary, Some(glyph::REFRESH), "Scan for saves").clicked()
+        }).inner;
+        let changed = self.save_manager.as_ref().is_none_or(|picker| picker.project.repo != project.repo);
+        if changed {
             let mut picker = self.project_save_picker(project.clone());
             picker.manage();
             self.save_manager = Some(picker);
+        } else if rescan {
+            let refreshed = self.project_save_picker(project.clone());
+            if let Some(picker) = &mut self.save_manager {
+                picker.refreshed(refreshed);
+                picker.scan_complete();
+            }
         }
         let name = private.then(|| self.display_name(&project));
         ui.add_space(12.0);
@@ -676,12 +729,12 @@ impl App {
         note(
             ui,
             if discover {
-                "Browse community repositories from PortWatch."
+                "Browse community repositories from BuildWatch."
             } else {
                 "Select a project to manage it, or press Play to choose a save."
             },
         );
-        let catalog = self.projects.lock().unwrap().clone();
+        let catalog = discover.then(|| self.projects.lock().unwrap().clone()).flatten();
         let mut rows = if discover {
             catalog
                 .as_ref()
@@ -696,22 +749,44 @@ impl App {
             .filter(|p| self.saved.pinned.contains(&p.repo))
             .count();
         let updates = rows.iter().filter(|p| self.update_for(p).is_some()).count();
+        let total = rows.len();
+        let private = self.screenshot_projects.is_some();
         ui.add_space(17.0);
         ui.horizontal_wrapped(|ui| {
+            if !private {
+                let search = if discover { &mut self.studio.discover_search } else { &mut self.search };
+                let hint = if discover { "Search community projects…" } else { "Search projects…" };
+                let field = theme::field(ui, search, hint, ui.available_width().min(260.0), Some(glyph::SEARCH));
+                field.widget_info(|| {
+                    let mut info = egui::WidgetInfo::text_edit(ui.is_enabled(), search.as_str(), search.as_str());
+                    info.label = Some(hint.trim_end_matches('…').to_owned());
+                    info
+                });
+                if !search.is_empty() && theme::small(ui, Look::Ghost, None, "Clear search", true).clicked() {
+                    search.clear();
+                    field.request_focus();
+                }
+            }
             if discover {
-                theme::badge(ui, "PortWatch", theme::lilac());
-                note(ui, &format!("{} community projects", rows.len()));
-                if theme::icon_button(
-                    ui,
-                    Look::Ghost,
-                    Size::Small,
-                    glyph::REFRESH,
-                    "Reload PortWatch",
-                )
-                .clicked()
-                {
+                if theme::icon_button(ui, Look::Ghost, Size::Small, glyph::REFRESH, "Reload BuildWatch").clicked() {
                     self.refresh_projects(ctx);
                 }
+                if theme::small(ui, Look::Ghost, Some(glyph::OPEN), "Open BuildWatch", true).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::BUILDWATCH_SITE));
+                }
+            }
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            if discover {
+                egui::ComboBox::from_id_salt("catalog-gpu")
+                    .width(86.0)
+                    .selected_text(["All GPUs", "NVIDIA", "AMD"][self.saved.gpu_filter.min(2)])
+                    .show_ui(ui, |ui| {
+                        for (i, label) in ["All GPUs", "NVIDIA", "AMD"].iter().enumerate() {
+                            ui.selectable_value(&mut self.saved.gpu_filter, i, *label);
+                        }
+                    });
             } else {
                 let filters = [
                     (0, format!("All   {}", rows.len())),
@@ -724,18 +799,13 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if discover {
-                    if ui.button(if self.studio.discover_az { "A–Z" } else { "Recent" })
-                        .on_hover_text("Change sort order").clicked() {
-                        self.studio.discover_az = !self.studio.discover_az;
-                    }
-                    egui::ComboBox::from_id_salt("catalog-gpu")
-                        .width(76.0)
-                        .selected_text(["All GPUs", "NVIDIA", "AMD"][self.saved.gpu_filter.min(2)])
+                    egui::ComboBox::from_id_salt("discover-sort")
+                        .width(103.0)
+                        .selected_text(if self.studio.discover_az { "A–Z" } else { "BuildWatch rank" })
                         .show_ui(ui, |ui| {
-                            for (i, label) in ["All GPUs", "NVIDIA", "AMD"].iter().enumerate() {
-                                ui.selectable_value(&mut self.saved.gpu_filter, i, *label);
-                            }
-                        });
+                            ui.selectable_value(&mut self.studio.discover_az, false, "BuildWatch rank");
+                            ui.selectable_value(&mut self.studio.discover_az, true, "A–Z");
+                        }).response.on_hover_text("Sort community projects");
                 } else {
                     egui::ComboBox::from_id_salt("library-sort")
                         .width(103.0).selected_text(self.studio.library_sort.label())
@@ -743,22 +813,12 @@ impl App {
                             for sort in [LibrarySort::Recent, LibrarySort::Name, LibrarySort::HighestFps, LibrarySort::LowestFps] {
                                 ui.selectable_value(&mut self.studio.library_sort, sort, sort.label());
                             }
-                            ui.separator();
-                            measurement_options(ui,&mut self.saved,None);
                         }).response.on_hover_text("Sort projects");
-                }
-                if self.screenshot_projects.is_none() {
-                    theme::field(
-                        ui,
-                        &mut self.search,
-                        "Search projects…",
-                        ui.available_width().clamp(105.0, 220.0),
-                        Some(glyph::SEARCH),
-                    );
                 }
             });
         });
-        let query = self.search.to_lowercase();
+        let query = if discover { &self.studio.discover_search } else { &self.search };
+        let query = query.trim().to_lowercase();
         rows.retain(|p| {
             let filter = self.studio.library_filter;
             let gpu = match self.saved.gpu_filter {
@@ -774,7 +834,7 @@ impl App {
                     || gpu.is_empty()
                     || p.custom
                     || p.gpu.iter().any(|g| g.eq_ignore_ascii_case(gpu)))
-                && (self.screenshot_projects.is_some()
+                && (private
                     || p.name.to_lowercase().contains(&query)
                     || p.repo.to_lowercase().contains(&query))
         });
@@ -785,20 +845,65 @@ impl App {
             }
             match catalog {
                 None => {
-                    ui.spinner();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        note(ui, "Loading projects from BuildWatch…");
+                    });
+                    return;
                 }
-                Some(Err(error)) => wrapped(
-                    ui,
-                    if self.screenshot_projects.is_some() {
-                        "PortWatch unavailable"
-                    } else {
-                        &error
-                    },
-                    theme::warn(),
-                ),
-                _ => {}
+                Some(Err(error)) => {
+                    theme::card(ui, 16.0, |ui| {
+                        ui.strong("BuildWatch unavailable");
+                        note(ui, "The community project list could not be loaded.");
+                        if !private {
+                            ui.collapsing("Connection details", |ui| wrapped(ui, &error, theme::muted()));
+                        }
+                        if theme::button(ui, Look::Secondary, Some(glyph::REFRESH), "Try again").clicked() {
+                            self.refresh_projects(ctx);
+                        }
+                    });
+                    return;
+                }
+                Some(Ok(_)) => {}
             }
-            self.discover_grid(ui, &rows);
+            if rows.is_empty() {
+                theme::card(ui, 16.0, |ui| {
+                    ui.strong(if total == 0 { "No community projects yet" } else { "No matching community projects" });
+                    if total > 0 && theme::button(ui, Look::Secondary, None, "Reset Discover filters").clicked() {
+                        self.studio.discover_search.clear();
+                        self.saved.gpu_filter = 0;
+                    }
+                });
+                return;
+            }
+            self.discover_grid(ui, &rows, &query);
+            return;
+        }
+        if rows.is_empty() {
+            theme::card(ui, 16.0, |ui| {
+                let (title, detail) = match (total, self.studio.library_filter, query.is_empty() || private) {
+                    (0, _, _) => ("Your library is empty", "Import a project or browse community projects to get started."),
+                    (_, _, false) => ("No matching projects", "Clear the search or select a different Library filter."),
+                    (_, 1, _) => ("No pinned projects", "Use the star beside a project to pin it."),
+                    (_, 2, _) => ("No updates available", "Projects with detected updates will appear here."),
+                    _ => ("No matching projects", "Select a different Library filter."),
+                };
+                ui.strong(title);
+                note(ui, detail);
+                ui.horizontal_wrapped(|ui| {
+                    if total == 0 {
+                        if theme::button_ex(ui, Look::Secondary, Size::Normal, Some(glyph::ADD), "Import Repo / ZIP", !private, false).clicked() {
+                            self.open_add_repo();
+                        }
+                        if theme::button(ui, Look::Ghost, None, "Browse Discover").clicked() {
+                            self.view = View::Discover;
+                        }
+                    } else if theme::button(ui, Look::Secondary, None, "Show all Library projects").clicked() {
+                        self.search.clear();
+                        self.studio.library_filter = 0;
+                    }
+                });
+            });
             return;
         }
         let averages = measured_averages(&self.saved);
@@ -823,9 +928,14 @@ impl App {
             let w = r.width();
             let columns = LibraryColumns::new(w);
             let fps_header = Rect::from_min_size(r.min + vec2(columns.fps, 0.0), vec2(64.0, r.height()));
-            if ui.interact(fps_header, ui.id().with("sort-fps"), Sense::click())
+            let sort = ui.interact(fps_header, ui.id().with("sort-fps"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Sort by your average FPS").clicked() {
+                .on_hover_text("Sort by your average FPS");
+            sort.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sort by FPS"));
+            if sort.has_focus() {
+                ui.painter().rect_stroke(fps_header.shrink(3.0), 4.0, Stroke::new(1.0_f32, theme::pink()));
+            }
+            if sort.clicked() {
                 self.studio.library_sort = if self.studio.library_sort == LibrarySort::HighestFps {
                     LibrarySort::LowestFps
                 } else {
@@ -840,14 +950,8 @@ impl App {
                 _ if self.saved.gameplay_samples_only => "GAMEPLAY FPS",
                 _ => "AVG FPS",
             };
-            for (x, label) in [
-                (12.0, "PROJECT"),
-                (columns.status, "STATUS"),
-                (columns.last_played, "LAST PLAYED"),
-                (columns.fps, fps_title),
-                (w - 166.0, "PIN"),
-                (w - 110.0, "ACTIONS"),
-            ] {
+            let details = columns.status.into_iter().flat_map(|(status, last)| [(status, "STATUS"), (last, "LAST PLAYED")]);
+            for (x, label) in [(12.0, "PROJECT"), (columns.fps, fps_title), (w - 166.0, "PIN"), (w - 110.0, "ACTIONS")].into_iter().chain(details) {
                 ui.painter().text(
                     pos2(r.left() + x, r.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -857,16 +961,6 @@ impl App {
                 );
             }
             ui.spacing_mut().item_spacing.y = 0.0;
-            if rows.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-                    note(ui, "No matching projects.");
-                    if ui.button("Browse Discover").clicked() {
-                        self.view = View::Discover;
-                    }
-                    ui.add_space(16.0);
-                });
-            }
             egui::ScrollArea::vertical()
                 .id_salt((
                     "library",
@@ -895,8 +989,11 @@ impl App {
         let row = ui
             .interact(open, ui.id().with("open"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if row.hovered() {
+        if row.hovered() || row.has_focus() {
             ui.painter().rect_filled(open, 0.0, theme::raised());
+        }
+        if row.has_focus() {
+            ui.painter().rect_stroke(open.shrink(2.0), 5.0, Stroke::new(1.0_f32, theme::pink()));
         }
         ui.painter()
             .hline(r.x_range(), r.top(), Stroke::new(1.0_f32, theme::line()));
@@ -905,38 +1002,17 @@ impl App {
             Rect::from_min_size(r.min + vec2(12.0, 10.0), vec2(57.0, 45.0)),
             &p.repo,
         );
+        let display_name = self.display_name(p);
         let name = theme::one_line(
             ui,
-            &self.display_name(p),
+            &display_name,
             theme::strong(17.0),
             theme::white(),
-            (columns.status - 92.0).max(25.0),
+            (columns.status.map_or(columns.fps, |(status, _)| status) - 92.0).max(25.0),
         );
         ui.painter()
             .galley(pos2(x + 80.0, r.top() + 12.0), name, theme::white());
-        ui.painter().text(
-            pos2(x + 80.0, r.top() + 37.0),
-            egui::Align2::LEFT_TOP,
-            if p.archive_exe.is_some() {
-                "ZIP build"
-            } else if p.local_exe.is_some() {
-                "Local program"
-            } else {
-                "Git repository"
-            },
-            theme::regular(12.0),
-            theme::muted(),
-        );
         let (label, color) = self.project_status(p);
-        ui.painter()
-            .circle_filled(pos2(x + columns.status + 4.0, y), 3.5, color);
-        ui.painter().text(
-            pos2(x + columns.status + 14.0, y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            theme::regular(12.0),
-            color,
-        );
         let state = self.state_of(&p.repo);
         let last = state
             .as_ref()
@@ -944,13 +1020,31 @@ impl App {
             .and_then(|a| a.last_run)
             .and_then(crate::build_activity::local_time)
             .unwrap_or_else(|| "—".into());
-        ui.painter().text(
-            pos2(x + columns.last_played, y),
-            egui::Align2::LEFT_CENTER,
-            last,
-            theme::regular(12.0),
-            theme::muted(),
-        );
+        let (status_x, status_y, status_width) = if let Some((status, last_played)) = columns.status {
+            ui.painter().text(
+                pos2(x + 80.0, r.top() + 37.0),
+                egui::Align2::LEFT_TOP,
+                if p.archive_exe.is_some() {
+                    "ZIP build"
+                } else if p.local_exe.is_some() {
+                    "Local program"
+                } else {
+                    "Git repository"
+                },
+                theme::regular(12.0),
+                theme::muted(),
+            );
+            ui.painter().text(pos2(x + last_played, y), egui::Align2::LEFT_CENTER, &last, theme::regular(12.0), theme::muted());
+            (x + status, y, last_played - status)
+        } else {
+            (x + 80.0, r.top() + 46.0, columns.fps - 80.0)
+        };
+        ui.painter().circle_filled(pos2(status_x + 4.0, status_y), 3.5, color);
+        let status_text = theme::one_line(ui, &label, theme::regular(12.0), color, (status_width - 22.0).max(16.0));
+        ui.painter().galley(pos2(status_x + 14.0, status_y - status_text.size().y * 0.5), status_text, color);
+        let row_name = format!("Open {display_name}");
+        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row_name));
+        let row = row.on_hover_text(format!("{display_name}\n{label}\nLast played {last}"));
         let badge = Rect::from_center_size(pos2(x + columns.fps + 21.0, y), vec2(42.0, 33.0));
         let ink = if fps.is_some() { theme::pink() } else { theme::muted() };
         ui.painter().rect(badge, 10.0, theme::raised(), Stroke::new(1.0_f32, theme::line()));
@@ -960,13 +1054,14 @@ impl App {
             self.select_profile(&p.repo);
         }
         let pinned = self.saved.pinned.contains(&p.repo);
-        let b = ui
-            .interact(pin, ui.id().with("pin"), Sense::click())
-            .on_hover_text(if pinned {
-                "Unpin project"
-            } else {
-                "Pin project"
-            });
+        let pin_label = if pinned { "Unpin project" } else { "Pin project" };
+        let b = ui.interact(pin, ui.id().with("pin"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(pin_label);
+        b.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, pinned, pin_label));
+        if b.has_focus() || b.hovered() {
+            ui.painter().rect(pin, 6.0, theme::raised(),
+                Stroke::new(1.0_f32, if b.has_focus() { theme::pink() } else { theme::line() }));
+        }
         ui.painter().text(
             pin.center(),
             egui::Align2::CENTER_CENTER,
@@ -1022,7 +1117,7 @@ impl App {
                     color,
                     if button.hovered() { 0.23 } else { 0.10 },
                 ),
-                Stroke::new(1.0_f32, theme::mix(theme::line(), color, 0.4)),
+                Stroke::new(1.0_f32, if button.has_focus() { theme::pink() } else { theme::mix(theme::line(), color, 0.4) }),
             );
             ui.painter().text(
                 rect.center(),
@@ -1094,14 +1189,18 @@ impl App {
                 Sense::hover()
             },
         );
-        ui.painter().rect_filled(
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_play, "Play project"));
+        ui.painter().rect(
             play,
             6.0,
-            if can_play {
+            if can_play && b.hovered() {
+                theme::mix(theme::deep(), theme::lilac(), 0.27)
+            } else if can_play {
                 theme::mix(theme::deep(), theme::lilac(), 0.15)
             } else {
                 theme::deep()
             },
+            if b.has_focus() { Stroke::new(1.0_f32, theme::pink()) } else { Stroke::NONE },
         );
         ui.painter().text(
             play.center(),
@@ -1114,6 +1213,7 @@ impl App {
                 theme::muted()
             },
         );
+        let b = if can_play { b.on_hover_cursor(egui::CursorIcon::PointingHand) } else { b };
         if b.on_hover_text(if can_play {
             "Play project"
         } else {
@@ -1125,10 +1225,10 @@ impl App {
             self.request_play(ctx, p);
         }
     }
-    fn discover_grid(&mut self, ui: &mut Ui, rows: &[Project]) {
+    fn discover_grid(&mut self, ui: &mut Ui, rows: &[Project], query: &str) {
         let columns = (ui.available_width() / 240.0).floor().clamp(1.0, 3.0) as usize;
         egui::ScrollArea::vertical()
-            .id_salt("discover-grid")
+            .id_salt(("discover-grid", query, self.saved.gpu_filter, self.studio.discover_az))
             .show(ui, |ui| {
                 for chunk in rows.chunks(columns) {
                     ui.columns(columns, |cols| {
@@ -1140,16 +1240,20 @@ impl App {
                                         Sense::hover(),
                                     );
                                     self.studio.artwork.thumbnail(ui.painter(), r, &p.repo);
-                                    ui.strong(self.display_name(p));
-                                    let mut meta = gpu_text(&p.gpu);
-                                    if p.verified {
-                                        meta.push_str("  ·  Verified");
-                                    }
+                                    let name = self.display_name(p);
+                                    let title = theme::one_line(ui, &name, theme::strong(16.0), theme::white(), ui.available_width());
+                                    let (rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
+                                    ui.painter().galley(rect.min, title, theme::white());
+                                    let mut meta = [gpu_text(&p.gpu), if p.verified { "Verified" } else { "Estimated" }.into()]
+                                        .into_iter().filter(|label| !label.is_empty()).collect::<Vec<_>>().join("  ·  ");
                                     if let Some(f) = p.fps {
                                         meta.push_str(&format!("  ·  {f:.0} FPS"));
                                     }
                                     note(ui, &meta);
-                                    if ui.button("View project").clicked() {
+                                    let open = theme::button(ui, Look::Secondary, None, "View project");
+                                    let label = format!("View {name}");
+                                    open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+                                    if open.on_hover_text(name).clicked() {
                                         self.select_profile(&p.repo);
                                     }
                                 });
@@ -1158,106 +1262,5 @@ impl App {
                     });
                 }
             });
-    }
-
-    pub(super) fn settings_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        theme::title(ui, "Global settings", 44.0, ui.available_width());
-        note(
-            ui,
-            "Defaults for all projects. Individual profiles can override them.",
-        );
-        ui.add_space(12.0);
-        if self.screenshot_projects.is_some() {
-            note(ui, "Settings are hidden in sharing mode.");
-            return;
-        }
-        ui.horizontal_top(|ui| {
-            let side = if ui.available_width() > 880.0 {
-                200.0
-            } else {
-                150.0
-            };
-            ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| {
-                theme::glass_frame(ui, 10.0, 5.0, theme::deep(), |ui| {
-                    ui.set_width(side - 12.0);
-                    for (i, label) in [
-                        "Files & storage",
-                        "Graphics",
-                        "Launch defaults",
-                        "Appearance & sharing",
-                        "Updates & credits",
-                        "Controls",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let (r, b) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 39.0), Sense::click());
-                        let sel = self.studio.settings_tab == i;
-                        if sel || b.hovered() {
-                            ui.painter().rect_filled(r, 6.0, theme::raised());
-                        }
-                        ui.painter().text(
-                            pos2(r.left() + 10.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            *label,
-                            theme::strong(14.0),
-                            if sel { theme::lilac() } else { theme::muted() },
-                        );
-                        if b.clicked() {
-                            self.studio.settings_tab = i;
-                        }
-                    }
-                });
-            });
-            let available = ui.available_size();
-            ui.allocate_ui_with_layout(available, Layout::top_down(Align::Min), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("settings", self.studio.settings_tab))
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| match self.studio.settings_tab {
-                        1 => {
-                            self.graphics_card(ui);
-                            self.fps_settings_card(ui);
-                        }
-                        5 => self.global_controls(ui),
-                        2 => {
-                            self.launch_card(ui);
-                            self.switches_card(ui);
-                        }
-                        3 => {
-                            theme::card(ui, 16.0, |ui| {
-                                ui.heading("Discord Rich Presence");
-                                ui.checkbox(&mut self.saved.discord.enabled, "Show gameplay on Discord");
-                                note(ui, "Shows the game’s registered Discord name and elapsed playtime while it is running.");
-                                if self.saved.discord.enabled {
-                                    note(ui, self.presence.status());
-                                    egui::CollapsingHeader::new("Discord application IDs").show(ui, |ui| {
-                                        for (label, value) in [
-                                            ("Game application ID", &mut self.saved.discord.game_id),
-                                            ("PalmVI Launcher ID (optional idle status)", &mut self.saved.discord.launcher_id),
-                                        ] {
-                                            ui.label(label);
-                                            ui.add(egui::TextEdit::singleline(value).char_limit(20).hint_text("Public application ID"));
-                                            if !value.trim().is_empty() && crate::discord::app_id(value).is_none() {
-                                                ui.colored_label(theme::warn(), "Enter a numeric Discord application ID.");
-                                            }
-                                        }
-                                    });
-                                    ui.ctx().request_repaint_after(Duration::from_secs(1));
-                                }
-                            });
-                            self.saved.appearance.controls(ui, &self.studio.artwork);
-                            self.pictures_card(ui);
-                        }
-                        4 => self.about_card(ui, ctx),
-                        _ => {
-                            self.game_files_card(ui, ctx);
-                            self.install_folder_card(ui);
-                            theme::card(ui, 16.0, |ui| self.build_tools_status(ui, ctx));
-                        }
-                    })
-            });
-        });
     }
 }
